@@ -529,6 +529,8 @@ export function App() {
 							onEdit={() => handleEdit(plant)}
 							onRefresh={loadPlants}
 							onPatch={patchPlant}
+							assistantMemos={assistant?.memos?.filter((m) => m.plantId === plant.id)}
+							onAssistantChange={setAssistant}
 						/>
 					))}
 				</div>

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.16.0
+
+**Assistant: it thinks about your answers right away, keeps notes on each plant, reminds and asks.** Until now an answer only reached it the next day, and it mostly talked about schedules.
+
+- **It looks after the plants like a person would.** It talks in the first person, as the one in charge, and explains with what the sensors show: *"Elsa's soil has been dry since yesterday (8%), give her a good soak. Monica is next, tomorrow: she's at 12% and loses 5 points a day."* It also looks ahead, not only at today
+- **The plan of the day (⏰).** Every check opens with one card, always at the top: what to do today (most urgent first, with the reason), who's next tomorrow, climate worth a gesture (cold nights on the terrace for tropical plants, dry air near the radiator for ferns), and that the rest is fine. On a quiet day it's one line. "Ask now" replaces it instead of adding a second one
+- **It writes down how it knows each plant.** For every plant with a soil sensor it keeps one note on what it learned from the sensors (how many days it takes to dry this season, how wet a watering gets it, the temperature and air humidity of its spot) and updates it when the season or the plant changes
+- It now gets, from the app, when each sensor plant will be dry (when the estimate is reliable) and the temperature and air humidity of the last 2-3 days, not just the current value
+
+- **Answers get a reply.** As soon as you answer a question the assistant looks at it again (a small request about that plant only) and replies on the card — *"Winter pause on purpose: let's move winter to 21 days so I stop nagging you"* — often with a follow-up card that turns the answer into a change. Besides the suggested options you can now type your own answer (**Other…**). Capped at 20 follow-ups a day
+- **Assistant notes on the plant.** What it understood from your answers and from the data ends up on the plant's card as a note (*"Kept dry in winter on purpose"*, *"Dries in ~9 days in autumn"*). They are not your notes and not final: ✏️ to correct one (a corrected note becomes a fact the assistant never rewrites), ✕ to delete it. Every check reads them, so it doesn't ask the same thing twice
+- **In the plan of the day, only what it agrees with.** It lists the plants to water or fertilize when it agrees they need it, and says so when it thinks one doesn't (a cactus in winter, rain yesterday on the terrace). For plants without a soil sensor it says "check the soil", like the card
+- **Plants left behind.** A plant due for days and not watered gets a "how come?" question (forgot, winter pause, someone else waters it…), unless a note already explains it
+- **Missing information.** At most one question per check about what's missing from a plant (species, location, pot size…); the answer can become a new **Set species / location / pot** action, with Undo
+- The app now hands the assistant each plant's care status as computed by the app itself (due, overdue by N days, dry for N days, late), so it doesn't do date math on its own. Up to 8 cards per check (was 6)
+
 ## 1.15.3
 
 **Assistant: it now sees how each plant has been drying, and looks at every plant.** Until now it only got the current soil reading, so it couldn't tell a plant drying normally from one that has barely moved in a week.

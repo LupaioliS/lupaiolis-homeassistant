@@ -332,7 +332,11 @@ export type AssistantActionType =
 	| 'set_soil_threshold'
 	| 'add_health_issue'
 	| 'resolve_health_issue'
-	| 'append_note';
+	| 'append_note'
+	| 'set_plant_info';
+
+/** set_plant_info: i dati della scheda che l'assistente può proporre di compilare. */
+export type AssistantInfoField = 'species' | 'location' | 'potSizeCm';
 
 export interface AssistantAction {
 	type: AssistantActionType;
@@ -345,11 +349,13 @@ export interface AssistantAction {
 	issueName?: string;
 	/** resolve_health_issue */
 	issueId?: string;
-	/** append_note, add_health_issue, resolve_health_issue (trattamento). */
+	/** append_note, add_health_issue, resolve_health_issue (trattamento), set_plant_info (specie, posizione). */
 	text?: string;
+	/** set_plant_info: quale dato; il valore è in `text` (specie, posizione) o `value` (vaso in cm). */
+	field?: AssistantInfoField;
 }
 
-export type AssistantCardKind = 'advice' | 'question' | 'action';
+export type AssistantCardKind = 'advice' | 'question' | 'action' | 'reminder';
 export type AssistantCardStatus = 'open' | 'answered' | 'applied' | 'dismissed' | 'undone';
 
 export interface AssistantCard {
@@ -363,6 +369,10 @@ export interface AssistantCard {
 	/** Solo per le domande: le risposte possibili, una si sceglie con un tocco. */
 	options?: string[];
 	answer?: string;
+	/** Cosa ne ha pensato l'assistente dopo la risposta (una richiesta a parte, subito). */
+	followUp?: string;
+	/** true mentre l'assistente ci sta pensando. */
+	followUpPending?: boolean;
 	action?: AssistantAction;
 	/** L'assistente l'ha applicata da sé (solo cambi piccoli, vedi server/assistant.ts). */
 	autoApplied?: boolean;
@@ -370,6 +380,24 @@ export interface AssistantCard {
 	previous?: unknown;
 	status: AssistantCardStatus;
 	updatedAt: string;
+}
+
+/**
+ * Un appunto dell'assistente su una pianta: ciò che ha capito dalle risposte e dai
+ * dati ("in inverno la innaffi ogni 3 settimane, va bene così"). Non è una nota
+ * dell'utente né un dato definitivo: si modifica o si cancella dalla scheda, e
+ * torna nel contesto di ogni giro — un appunto corretto a mano vale come un fatto.
+ */
+export interface AssistantMemo {
+	id: string;
+	plantId: string;
+	text: string;
+	createdAt: string;
+	updatedAt: string;
+	/** La card da cui è nato, se c'è. */
+	cardId?: string;
+	/** Modificato dall'utente: l'assistente non lo riscrive più. */
+	editedByUser?: boolean;
 }
 
 export interface AssistantState {
@@ -380,4 +408,5 @@ export interface AssistantState {
 	lastError: string | null;
 	running: boolean;
 	cards: AssistantCard[];
+	memos: AssistantMemo[];
 }

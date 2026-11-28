@@ -10,13 +10,16 @@ interface AssistantPanelProps {
 	onSelectPlant: (plantId: string) => void;
 }
 
-// Le card applicate da sola restano visibili così a lungo, col pulsante "annulla".
+// Le card applicate da sola restano visibili così a lungo, col pulsante "annulla";
+// le domande risposte, con quello che ne ha pensato l'assistente, altrettanto.
 const AUTO_APPLIED_VISIBLE_MS = 2 * 24 * 60 * 60 * 1000;
+const ANSWERED_VISIBLE_MS = 2 * 24 * 60 * 60 * 1000;
 
 const KIND_EMOJI: Record<AssistantCard['kind'], string> = {
 	advice: '💡',
 	question: '❓',
 	action: '🛠️',
+	reminder: '⏰',
 };
 
 const HEALTH_GROUP: Record<string, string> = { pest: 'pests', disease: 'diseases', fungus: 'fungi' };
@@ -46,11 +49,22 @@ function describeAction(action: AssistantAction, plant: Plant | undefined): stri
 			return t('assistant.action.resolve_health_issue');
 		case 'append_note':
 			return t('assistant.action.append_note').replace('{text}', action.text ?? '');
+		case 'set_plant_info': {
+			const field = action.field ?? 'species';
+			const current = plant?.[field];
+			return t('assistant.action.set_plant_info')
+				.replace('{field}', t(`assistant.field.${field}`))
+				.replace('{from}', current != null && current !== '' ? `${current} → ` : '')
+				.replace('{value}', String(field === 'potSizeCm' ? action.value : action.text));
+		}
 	}
 }
 
 function isVisible(card: AssistantCard, now: number): boolean {
 	if (card.status === 'open') return true;
+	if (card.status === 'answered') {
+		return card.followUpPending === true || (card.followUp != null && now - new Date(card.updatedAt).getTime() < ANSWERED_VISIBLE_MS);
+	}
 	return card.status === 'applied' && card.autoApplied === true && now - new Date(card.updatedAt).getTime() < AUTO_APPLIED_VISIBLE_MS;
 }
 
@@ -58,12 +72,19 @@ export function AssistantPanel({ state, plants, onChange, onSelectPlant }: Assis
 	const [busy, setBusy] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [collapsed, setCollapsed] = useState(false);
+	// La card su cui si sta scrivendo una risposta libera, e il testo.
+	const [freeAnswer, setFreeAnswer] = useState<{ id: string; text: string } | null>(null);
 
 	if (!state.enabled) return null;
 
 	const now = Date.now();
-	const cards = state.cards.filter((c) => isVisible(c, now));
+	// Il piano del giorno sta sempre in cima: è la prima cosa da leggere.
+	const cards = state.cards
+		.filter((c) => isVisible(c, now))
+		.sort((a, b) => Number(b.kind === 'reminder') - Number(a.kind === 'reminder'));
 	const plantById = new Map(plants.map((p) => [p.id, p]));
+	// Il numero sul titolo conta solo ciò che aspetta l'utente, non le risposte già date.
+	const openCount = cards.filter((c) => c.status === 'open').length;
 
 	const run = async (key: string, work: () => Promise<AssistantState>) => {
 		setBusy(key);
@@ -82,7 +103,7 @@ export function AssistantPanel({ state, plants, onChange, onSelectPlant }: Assis
 			<header className="assistant-header">
 				<button type="button" className="assistant-title" onClick={() => setCollapsed((v) => !v)} aria-expanded={!collapsed}>
 					🤖 {t('assistant.title')}
-					{cards.length > 0 && <span className="assistant-count">{cards.length}</span>}
+					{openCount > 0 && <span className="assistant-count">{openCount}</span>}
 				</button>
 				<button
 					type="button"
@@ -124,6 +145,39 @@ export function AssistantPanel({ state, plants, onChange, onSelectPlant }: Assis
 										</div>
 										<p className="assistant-card-body">{card.body}</p>
 
+										{card.answer && (
+											<p className="assistant-card-answer">
+												<strong>{t('assistant.you')}:</strong> {card.answer}
+											</p>
+										)}
+										{card.followUpPending && <p className="assistant-card-followup is-pending">🤖 {t('assistant.thinking')}</p>}
+										{card.followUp && <p className="assistant-card-followup">🤖 {card.followUp}</p>}
+
+										{card.kind === 'question' && card.status === 'open' && freeAnswer?.id === card.id && (
+											<form
+												className="assistant-free-answer"
+												onSubmit={(e) => {
+													e.preventDefault();
+													const text = freeAnswer.text.trim();
+													if (!text) return;
+													setFreeAnswer(null);
+													void run(card.id, () => api.answerAssistantCard(card.id, text));
+												}}
+											>
+												<input
+													type="text"
+													autoFocus
+													maxLength={300}
+													placeholder={t('assistant.otherPlaceholder')}
+													value={freeAnswer.text}
+													onChange={(e) => setFreeAnswer({ id: card.id, text: e.target.value })}
+												/>
+												<button type="submit" className="btn btn-primary" disabled={pending || !freeAnswer.text.trim()}>
+													{t('assistant.send')}
+												</button>
+											</form>
+										)}
+
 										{card.action && (
 											<p className="assistant-card-action">
 												{card.autoApplied ? `✅ ${t('assistant.autoApplied')}: ` : ''}
@@ -132,7 +186,7 @@ export function AssistantPanel({ state, plants, onChange, onSelectPlant }: Assis
 										)}
 
 										<div className="assistant-card-buttons">
-											{card.kind === 'question' && card.options?.map((option) => (
+											{card.kind === 'question' && card.status === 'open' && card.options?.map((option) => (
 												<button
 													key={option}
 													type="button"
@@ -143,6 +197,16 @@ export function AssistantPanel({ state, plants, onChange, onSelectPlant }: Assis
 													{option}
 												</button>
 											))}
+											{card.kind === 'question' && card.status === 'open' && freeAnswer?.id !== card.id && (
+												<button
+													type="button"
+													className="btn btn-secondary"
+													disabled={pending}
+													onClick={() => setFreeAnswer({ id: card.id, text: '' })}
+												>
+													{t('assistant.other')}
+												</button>
+											)}
 											{card.action && card.status === 'open' && (
 												<button
 													type="button"

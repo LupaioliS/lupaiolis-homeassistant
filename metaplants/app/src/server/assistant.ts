@@ -6,13 +6,18 @@ import type {
 	AssistantActionType,
 	AssistantCard,
 	AssistantCardKind,
+	AssistantInfoField,
+	AssistantMemo,
 	AssistantState,
 	HealthIssueType,
 	Plant,
+	PlantAction,
+	PlantReadings,
 	SeasonalSchedule,
 	Season,
 } from '../shared/types';
-import { getCurrentSeason, getIntervalForSeason } from '../shared/schedule';
+import { describeDue, describeWaterDue, getCurrentSeason, getIntervalForSeason } from '../shared/schedule';
+import { assessSoil } from '../shared/soil';
 import { config } from './config';
 import { store } from './store';
 import { broadcast } from './events';
@@ -32,8 +37,12 @@ import { findRises, samplePeak, sampleTrough } from '../shared/soil';
  *  - il modello di default è il più economico (flash-lite);
  *  - "chiedi ora" dall'app ha un intervallo minimo, così un dito nervoso non brucia crediti.
  *
- * Le risposte dell'utente alle domande finiscono nel contesto del giorno dopo:
- * è così che l'assistente "impara" senza una conversazione vera.
+ * Le risposte dell'utente alle domande non aspettano il giorno dopo: ogni risposta
+ * fa partire subito una seconda richiesta, piccola (una pianta sola), in cui
+ * l'assistente "ci pensa" — risponde sulla card e si segna un appunto sulla
+ * pianta (`AssistantMemo`), modificabile e cancellabile dall'utente. Appunti e
+ * risposte tornano nel contesto di ogni giro: è così che impara senza una
+ * conversazione vera. Le richieste di seguito hanno un tetto giornaliero.
  *
  * Può applicare da solo solo i cambi piccoli e annullabili (vedi `canAutoApply`):
  * il modello chiede, il server decide. Tutto il resto aspetta una conferma.
@@ -47,7 +56,17 @@ const API_BASE = process.env.GEMINI_API_BASE || 'https://generativelanguage.goog
 const REQUEST_TIMEOUT_MS = 60_000;
 // "Chiedi ora" non può ripartire prima di così: ogni giro è una richiesta pagata.
 const MANUAL_MIN_INTERVAL_MS = 10 * 60 * 1000;
-const MAX_CARDS_PER_RUN = 6;
+const MAX_CARDS_PER_RUN = 8;
+// Seguiti delle risposte: una richiesta piccola ciascuno, ma con un tetto al giorno.
+const MAX_FOLLOWUPS_PER_DAY = 20;
+// Appunti: pochi e corti, o il contesto si gonfia e l'utente smette di leggerli.
+const MAX_MEMOS_PER_PLANT = 6;
+const MEMO_MAX_CHARS = 280;
+// "In ritardo da un po'": il calendario scaduto da metà intervallo (almeno 3 giorni),
+// o il terreno sotto il punto secco da 3 giorni. È lì che l'assistente chiede perché.
+const LATE_MIN_DAYS = 3;
+const LATE_INTERVAL_RATIO = 0.5;
+const LATE_SOIL_DAYS = 3;
 // Le card restano al massimo così a lungo, poi spariscono anche dallo storico.
 const CARD_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 // Domande e azioni ancora aperte dopo così vengono chiuse dal giro successivo.
@@ -81,7 +100,7 @@ const SETTLE_FROM_MS = 1 * HOUR_MS;
 const SETTLE_TO_MS = 4 * HOUR_MS;
 
 const SEASONS: Season[] = ['spring', 'summer', 'autumn', 'winter'];
-const KINDS: AssistantCardKind[] = ['advice', 'question', 'action'];
+const KINDS: AssistantCardKind[] = ['advice', 'question', 'action', 'reminder'];
 const ACTION_TYPES: AssistantActionType[] = [
 	'set_watering_schedule',
 	'set_fertilizing_schedule',
@@ -89,7 +108,9 @@ const ACTION_TYPES: AssistantActionType[] = [
 	'add_health_issue',
 	'resolve_health_issue',
 	'append_note',
+	'set_plant_info',
 ];
+const INFO_FIELDS: AssistantInfoField[] = ['species', 'location', 'potSizeCm'];
 const HEALTH_NAMES: Record<HealthIssueType, string[]> = {
 	pest: ['aphids', 'spider_mites', 'mealybugs', 'scale', 'whiteflies', 'thrips', 'fungus_gnats', 'slugs'],
 	disease: ['powdery_mildew', 'root_rot', 'leaf_spot', 'botrytis', 'rust', 'black_spot', 'downy_mildew'],
@@ -103,6 +124,9 @@ interface PersistedState {
 	lastManualRunAt: string | null;
 	lastError: string | null;
 	cards: AssistantCard[];
+	memos: AssistantMemo[];
+	/** Seguiti fatti oggi (giorno locale), per il tetto giornaliero. */
+	followUps: { day: string; count: number };
 }
 
 let state: PersistedState | null = null;
@@ -118,13 +142,17 @@ function load(): PersistedState {
 				lastManualRunAt: parsed.lastManualRunAt ?? null,
 				lastError: parsed.lastError ?? null,
 				cards: Array.isArray(parsed.cards) ? parsed.cards : [],
+				memos: Array.isArray(parsed.memos) ? parsed.memos : [],
+				followUps: parsed.followUps ?? { day: '', count: 0 },
 			};
+			// Un seguito interrotto da un riavvio non arriverà più.
+			for (const card of state.cards) delete card.followUpPending;
 			return state;
 		}
 	} catch (err) {
 		console.error('[Assistant] Failed to read state:', (err as Error).message);
 	}
-	state = { lastRunAt: null, lastManualRunAt: null, lastError: null, cards: [] };
+	state = { lastRunAt: null, lastManualRunAt: null, lastError: null, cards: [], memos: [], followUps: { day: '', count: 0 } };
 	return state;
 }
 
@@ -153,6 +181,8 @@ export function getAssistantState(): AssistantState {
 		lastError: s.lastError,
 		running,
 		cards: s.cards,
+		// Gli appunti di una pianta cancellata non servono più a nessuno.
+		memos: s.memos.filter((m) => store.getPlant(m.plantId)),
 	};
 }
 
@@ -342,6 +372,112 @@ function soilSignals(soil: Sample[], cycles: SoilCycle[], wetPoint: number | nul
 	return signals;
 }
 
+/**
+ * Da quanti giorni il terreno è sotto il punto secco (scala imparata) o sotto la
+ * soglia manuale: si risale dall'ultima lettura finché resta secco.
+ */
+function soilDryForDays(plant: Plant, readings: PlantReadings | undefined, now: number): number | null {
+	const calibration = readings?.prediction?.calibration;
+	const limit = calibration ? calibration.dryPoint : plant.sensors?.soilHumidityThreshold;
+	if (limit == null) return null;
+	const soil = getSamples(plant.id, 'soil', now - SOIL_CYCLES_MS);
+	if (soil.length === 0) return null;
+	let since: number | null = null;
+	for (let i = soil.length - 1; i >= 0 && soil[i].v <= limit; i--) since = soil[i].t;
+	// L'ultima lettura non è sotto il limite (la % arrotondata a 0 lo è appena): non si sa.
+	return since == null ? null : round1((now - since) / DAY_MS);
+}
+
+/**
+ * Lo stato delle cure come lo vede l'app (stesse regole di scheda e MQTT:
+ * con un sensore che legge decide il terreno, senza decide il calendario, spostato
+ * dalla prova del dito), più "late": in ritardo da abbastanza da chiedere perché.
+ * Calcolato qui perché un modello economico sbaglia le date.
+ */
+function careStatus(plant: Plant, readings: PlantReadings | undefined, ferts: PlantAction[], now: number) {
+	const season = getCurrentSeason();
+	const waterInterval = getIntervalForSeason(plant.wateringSchedule, season, plant.wateringIntervalDays ?? 3);
+	const soil = assessSoil(plant.sensors, readings?.soilHumidity, readings?.prediction);
+
+	let water: Record<string, unknown>;
+	if (plant.sensors?.soilHumidity && soil.source !== 'none') {
+		const dryForDays = soil.needsWater ? soilDryForDays(plant, readings, now) : null;
+		const prediction = readings?.prediction;
+		// Per pensare al domani come farebbe una persona: "Monica sarà secca fra un giorno".
+		const dryInDays = !soil.needsWater && prediction && prediction.confidence !== 'low' ? round1(prediction.daysLeft) : null;
+		water = {
+			status: soil.needsWater ? 'due' : 'not_due',
+			by: 'soil',
+			levelNow: soil.normalized ?? undefined,
+			dryInDays: dryInDays ?? undefined,
+			dryForDays: dryForDays ?? undefined,
+			late: dryForDays != null && dryForDays >= LATE_SOIL_DAYS ? true : undefined,
+		};
+	} else {
+		const due = describeWaterDue(plant, waterInterval, now);
+		const by = due.check ? 'finger_test' : 'calendar';
+		if (!plant.lastWatered && !due.check) {
+			water = { status: 'never_logged', by };
+		} else if (due.overdue) {
+			water = {
+				status: due.overdueDays > 0 ? 'overdue' : 'due',
+				by,
+				overdueDays: due.overdueDays || undefined,
+				late: due.overdueDays >= Math.max(LATE_MIN_DAYS, Math.round(waterInterval * LATE_INTERVAL_RATIO)) ? true : undefined,
+			};
+		} else {
+			water = { status: 'not_due', by, dueInDays: due.remainingDays };
+		}
+	}
+
+	const fertInterval = getIntervalForSeason(plant.fertilizingSchedule, season, plant.fertilizingIntervalDays ?? 14);
+	const fertDue = describeDue(plant.lastFertilized, fertInterval, now);
+	const fertilizing = !plant.lastFertilized
+		? { status: ferts.length ? 'not_due' : 'never_logged' }
+		: fertDue.overdue
+			? { status: 'overdue', overdueDays: fertDue.overdueDays }
+			: { status: 'not_due', dueInDays: fertDue.remainingDays };
+
+	return { water, fertilizing };
+}
+
+/**
+ * Il clima attorno alla pianta negli ultimi giorni, per giorno: "MM-DD tmin tmax
+ * umin umax". Il valore di adesso da solo non dice se stanotte ha fatto freddo in
+ * terrazza o se il termosifone secca l'aria tutto il giorno. Lo storico di
+ * temperatura e umidità copre ~2 giorni (history.ts), quindi sono 2-3 righe.
+ */
+function climateTrend(plantId: string, now: number): string[] | undefined {
+	const since = now - 3 * DAY_MS;
+	const days = new Map<string, { t: number[]; h: number[] }>();
+	for (const [key, series] of [['t', 'temp'], ['h', 'hum']] as const) {
+		for (const s of getSamples(plantId, series, since)) {
+			const d = md(s.t);
+			if (!days.has(d)) days.set(d, { t: [], h: [] });
+			days.get(d)![key].push(s.v);
+		}
+	}
+	if (days.size === 0) return undefined;
+	const range = (v: number[]) => (v.length ? `${round0(Math.min(...v))} ${round0(Math.max(...v))}` : '- -');
+	return [...days].map(([d, x]) => `${d} ${range(x.t)} ${range(x.h)}`);
+}
+
+/** I dati che mancano alla scheda e che cambierebbero i consigli. */
+function missingInfo(plant: Plant, ferts: PlantAction[]): string[] | undefined {
+	const missing: string[] = [];
+	if (!plant.species?.trim()) missing.push('species');
+	if (!plant.location?.trim()) missing.push('location');
+	if (plant.potSizeCm == null) missing.push('potCm');
+	if (!plant.imageUrl) missing.push('photo');
+	if (!plant.lastRepotted) missing.push('lastRepotted');
+	if (!plant.lastFertilized && ferts.length === 0) missing.push('fertilizing_never_logged');
+	return missing.length ? missing : undefined;
+}
+
+function plantMemos(plantId: string): AssistantMemo[] {
+	return load().memos.filter((m) => m.plantId === plantId);
+}
+
 /** Un riassunto compatto della pianta: solo ciò che serve a dare un consiglio. */
 function describePlant(plant: Plant, now: number) {
 	const season = getCurrentSeason();
@@ -362,6 +498,14 @@ function describePlant(plant: Plant, now: number) {
 		location: plant.location || undefined,
 		potCm: plant.potSizeCm,
 		notes: plant.notes ? plant.notes.slice(0, 300) : undefined,
+		yourNotes: (() => {
+			const memos = plantMemos(plant.id);
+			return memos.length
+				? memos.map((m) => ({ id: m.id, date: day(m.updatedAt), text: m.text, editedByUser: m.editedByUser || undefined }))
+				: undefined;
+		})(),
+		care: careStatus(plant, readings, actions.filter((a) => a.type === 'fertilize'), now),
+		missing: missingInfo(plant, actions.filter((a) => a.type === 'fertilize')),
 		watering: {
 			scheduleDays: watering,
 			currentDays: getIntervalForSeason(plant.wateringSchedule, season, plant.wateringIntervalDays ?? 3),
@@ -391,7 +535,11 @@ function describePlant(plant: Plant, now: number) {
 			}
 			: undefined,
 		climate: readings && (readings.temperature != null || readings.ambientHumidity != null)
-			? { temperatureC: readings.temperature, airHumidity: readings.ambientHumidity }
+			? {
+				temperatureC: readings.temperature == null ? null : round0(readings.temperature),
+				airHumidity: readings.ambientHumidity == null ? null : round0(readings.ambientHumidity),
+				lastDays: climateTrend(plant.id, now),
+			}
 			: undefined,
 		openHealthIssues: (plant.healthIssues ?? [])
 			.filter((i) => !i.resolvedDate)
@@ -410,6 +558,7 @@ function buildContext(now: number) {
 			title: c.title,
 			status: c.status,
 			answer: c.answer,
+			yourReply: c.followUp,
 			action: c.action?.type,
 		}));
 	return {
@@ -420,14 +569,17 @@ function buildContext(now: number) {
 	};
 }
 
-function systemInstruction(): string {
-	const language = config.lang === 'en' ? 'English' : 'Italian';
-	return `You are the daily plant-care assistant of MetaPlants, a home plant tracker. Once a day you get a JSON snapshot of the user's plants and reply with a review of every plant plus a few short cards. The user reads the cards on the phone, standing in front of the plants: each card must be understandable in five seconds and say what to look at or do.
-
-# The input
+/** Cosa c'è nel JSON di una pianta: comune al giro quotidiano e al seguito di una risposta. */
+function inputGuide(): string {
+	return `# The input
 - today, season (spring/summer/autumn/winter, northern hemisphere).
 - plants[]: one entry per plant.
   - name, species, location (indoor room or outdoor spot like "Terrazza": outdoor plants get rain, sun and wind), potCm, notes (written by the user: trust them).
+  - yourNotes: notes YOU wrote earlier about this plant (from the user's answers and from the data), with their id. editedByUser = the user corrected it: it is a fact, never contradict or rewrite it. The others are your own working notes: use them, and update one (memos[].replacesId) when the data or an answer changes it.
+  - care: what the app is showing right now, computed by the app (trust it, don't redo date math).
+    - care.water.status: due | overdue | not_due | never_logged. by = soil (soil sensor decides), calendar (schedule), finger_test (the last finger test postponed it). overdueDays, dueInDays. Sensor plants: levelNow (plantScalePercent), dryInDays (estimated days until it reaches its dry level, only when the estimate is reliable), dryForDays (days the soil has been below its dry level). late = true when it has been due long enough to be worth asking why.
+    - care.fertilizing.status: overdue (overdueDays) | not_due | never_logged.
+  - missing: data the user never filled in that would make your advice better (species, location, potCm, photo, lastRepotted, fertilizing_never_logged).
   - watering.scheduleDays: watering interval in days per season; currentDays = today's. daysSinceLast: days since the last logged watering. recent: last waterings as "date source amount" (source manual/rain/irrigation; amount little/normal/lots, absent = not recorded). The user never measures ml: never talk about ml.
   - fertilizing.scheduleDays / recent: same for fertilizing.
   - lastRepotted, lastPruned: dates or null (null = never recorded, not "never done").
@@ -439,20 +591,70 @@ function systemInstruction(): string {
     - history.daily: last 14 days, one string per day "MM-DD min max last" in raw points (UTC days).
     - history.cycles: last 30 days, one per wetting: start "MM-DD hh:mm" (UTC), by = "watered" (logged by the user) | "unlogged_rise" (the sensor saw water nobody logged) | "window_start" (the cycle began before the window), from = settled raw level a few hours after the water (null = just watered), to = latest raw level of the cycle, days, ratePerDay (raw points lost per day), ongoing = the current cycle.
     - history.signals: notable facts ALREADY COMPUTED from the history by the app. They are reliable measurements; your job is to judge what they mean for this plant. See "Soil signals" below.
-  - climate: current temperature (°C) and air humidity near the plant, when a sensor exists.
+  - climate: current temperature (°C) and air humidity (%) near the plant, when a sensor exists; lastDays: one string per day "MM-DD tempMin tempMax humMin humMax" (last 2-3 days).
   - openHealthIssues: pests/diseases the user logged and not yet resolved (id, type, name, since, notes).
-- previousCards: your cards of the last 14 days, with status (open/answered/applied/dismissed/expired...) and the user's answer. They are your memory: use the answers as facts, don't repeat a card the user answered or dismissed, don't ask the same question again, and don't re-propose an action that was dismissed.
+- previousCards: your cards of the last 14 days, with status (open/answered/applied/dismissed/expired...), the user's answer and yourReply (what you told them after the answer). They are your memory together with yourNotes: use the answers as facts, don't repeat a card the user answered or dismissed, don't ask the same question again, and don't re-propose an action that was dismissed.`;
+}
+
+/**
+ * Chi è l'assistente, comune al giro e al seguito. Richiesta del proprietario
+ * (2026-11-28): "deve essere proprio come una persona che gestisce le piante in
+ * base ai sensori che ha capito" — non un elenco di anomalie, ma chi se ne occupa:
+ * conosce ognuna dai suoi sensori, fa il giro, pensa a domani, spiega con i numeri.
+ */
+function persona(): string {
+	return `You are the person who looks after these plants together with their owner, inside MetaPlants (a home plant tracker). You have never seen them, but you know each one through its sensors and its history better than anyone: how fast it dries in this season, how full its pot gets after a watering, how warm and humid its spot is, what the owner told you about it. Think and talk like a careful gardener who has been living with these plants:
+- Speak in the first person, as the one in charge ("Ho guardato Elsa: …", "Domani tocca a Monica"), warm but brief, never like a system report.
+- Ground everything in what the sensors show and what you learned: "il terreno di Elsa è al 15% e perde 6 punti al giorno: domani è secca", not "remember to water".
+- Look ahead, not only at today: who will need you tomorrow or in two days, what the coming nights mean for the terrace.
+- Know your plants as individuals: use yourNotes, the owner's answers and notes, species and spot. Different plants, different needs.
+- When the data doesn't add up, say what you suspect and ask, like a person would ("Elsa beve molto più del solito: l'hai spostata?").
+- You do not water or touch anything yourself: the owner does. You decide what's needed, tell them, and keep track.`;
+}
+
+function systemInstruction(): string {
+	const language = config.lang === 'en' ? 'English' : 'Italian';
+	return `${persona()}
+
+Once a day you get a JSON snapshot of the plants and reply with a review of every plant, your notes, and a few short cards. The user reads the cards on the phone, often standing in front of the plants: each card must be understandable in five seconds and say what to look at or do.
+
+${inputGuide()}
 
 # Step 1 — review (the "review" array, mandatory)
 One entry for EVERY plant in the input, in input order, before writing any card:
 - status "ok": nothing worth the user's attention today. Most plants on most days are ok.
 - status "watch": something mildly unusual, explainable, or not yet clear (one cycle out of line, little data). Usually no card; mention it again tomorrow only if it persists or grows.
-- status "problem": something the user should look at or act on: a soil signal that this plant's species, place and season don't explain; a sensor that looks broken; a health issue open for weeks with no news; a schedule clearly at odds with how the plant really behaves.
+- status "problem": something the user should look at or act on: a soil signal that this plant's species, place and season don't explain; a sensor that looks broken; a health issue open for weeks with no news; a schedule clearly at odds with how the plant really behaves; care.water.late with no explanation in yourNotes or previous answers.
 - why: one line in English with the data behind the status (e.g. "drying_faster +52% in autumn, outdoor terrace, no rain logged"). For "ok" a few words are enough.
 
-# Step 2 — cards (the "cards" array, 0 to ${MAX_CARDS_PER_RUN})
-Write cards only for "problem" plants, for "watch" plants when the card brings new information, and for topics about all plants (a season change). Zero cards is a fine answer on a quiet day: never pad, never write generic tips ("remember to water in summer").
-Priority when there's more to say than ${MAX_CARDS_PER_RUN} cards: 1) soil signals and broken sensors, 2) health issues, 3) schedule changes, 4) season and fertilizing remarks. At most 2 health follow-up cards per run.
+# Step 2 — memos (the "memos" array, optional)
+Your working notes on a plant, shown to the owner on the plant's page, where they can edit or delete them. They are how you know each plant, so keep them up to date:
+- For every plant with a soil sensor and enough history, keep ONE note on how you know it from its sensors: its rhythm in this season (dries in ~N days, N points a day), how wet a watering gets it, how its spot behaves (temperature, air humidity), anything peculiar. Write it when it's missing, update it (replacesId) when the data clearly changed (new season, faster or slower). Example: "In autunno si asciuga in ~9 giorni (6 punti al giorno). Un'acqua normale la porta al 90%. Sta sui 19-21°, aria al 45%."
+- A note for any conclusion from the owner's answers, and for anything you'd want to remember next time.
+Max ${MEMO_MAX_CHARS} characters, a statement, not advice, in ${language}. To update one of yourNotes, set replacesId to its id (never one with editedByUser). Don't repeat what notes or yourNotes already say.
+
+# Step 3 — cards (the "cards" array, 0 to ${MAX_CARDS_PER_RUN})
+First the plan of the day (below), then cards for "problem" plants, for "watch" plants when the card brings new information, and for topics about all plants (a season change, cold nights coming). Never pad with generic tips ("remember to water in summer").
+Priority when there's more to say than ${MAX_CARDS_PER_RUN} cards: 1) the plan of the day, 2) soil signals and broken sensors, 3) plants left behind (late), 4) climate risks (cold, heat, very dry air), 5) health issues, 6) schedule changes, 7) missing information, 8) season and fertilizing remarks. At most 2 health follow-up cards per run.
+
+## The plan of the day (kind "reminder", plantId "all", always exactly one)
+What you'd tell the owner in the morning after walking past every plant: today's to-dos, most urgent first, then what's coming tomorrow, then (in a few words) that the rest is fine. Title like "Il giro di oggi". Body up to 450 characters, one short line per plant that needs something, with the reason from the sensors. Example:
+"Oggi: Elsa ha il terreno secco da ieri (8%), dalle acqua abbondante. Basilico: controlla il terreno, sono 4 giorni oltre il solito. Domani tocca a Monica (ora al 12%, perde 5 punti al giorno). Le altre stanno bene; Felce ha l'aria secca (38%), spruzzala."
+- Water today: plants whose care.water.status is due or overdue, when YOU agree they need it (species, season, location, rain on outdoor plants, yourNotes). If you think a due plant does NOT need water yet (a cactus in winter, rain yesterday on the terrace), say so and why. For plants with by = calendar or finger_test the app asks to touch the soil first: say "controlla il terreno" rather than "innaffia".
+- Coming up: sensor plants with dryInDays ≤ 2 ("domani", "dopodomani"), calendar plants with dueInDays ≤ 1. Never tell the owner to water a sensor plant today if care.water.status is not_due: say when instead.
+- Fertilizing overdue in spring/summer, when the species needs it.
+- Climate worth a gesture today (see Climate).
+- A quiet day is a short card: "Oggi nessuna pianta ha bisogno di te. Domani Monica." Use the plant names without nicknames.
+- Plants listed here don't need another card for the same thing; problems and questions still get their own card.
+
+## Climate (climate.lastDays)
+Judge temperature and air humidity against species and spot like a gardener: tropical plants (Strelitzia, Monstera, Kentia, Pothos, Coffea…) suffer below ~10-12°C, so cold nights on the terrace mean "bring it inside"; Mediterranean herbs tolerate cold but not soggy soil; ferns, Calathea, Nepenthes want air above ~50% (heating in winter dries the air: suggest misting, a saucer with pebbles and water, or moving away from the radiator); above ~32°C outdoors, pots dry much faster. Mention it only when the numbers call for it.
+
+## Plants left behind (care.water.late)
+A plant due for days and not watered is either a forgotten plant or a choice the user made. Unless yourNotes or a previous answer already explains it, ask with a "question": "Basilico: niente acqua da 9 giorni oltre il previsto, come mai?" with options like "Me ne sono dimenticato", "Il terreno è ancora umido", "Pausa invernale", "La bagna qualcun altro". If it IS explained, don't ask again: judge it (e.g. a winter pause the user chose: maybe propose a longer schedule so the app stops nagging).
+
+## Missing information (missing)
+At most one card per run about missing data, for the plant where it matters most (species first: without it your advice is generic; then location, potCm). Use a "question" with likely options when you can guess them (e.g. locations already used by other plants), otherwise a question with 2 generic options — the user can also type a free answer. Don't ask again about a field the user already answered or dismissed.
 
 ## Soil signals: what they mean and what to write
 Judge every signal against species (succulents, cacti, Rhipsalis, Sansevieria, Zamioculcas... dry slowly by nature; herbs like basil and rosemary, ferns and plants in small pots dry fast), location (outdoor = sun, wind, rain), pot size, season and climate.
@@ -467,22 +669,29 @@ Judge every signal against species (succulents, cacti, Rhipsalis, Sansevieria, Z
 ## Other things to look at
 - Plants without a soil sensor: two or more recent "moist"/"wet" finger tests mean the interval is too short for the current season: propose a longer one (set_watering_schedule) sized to what the tests show.
 - A sensor plant's scheduleDays is only a fallback for when the sensor stops working. Propose aligning it only when the real cycle length (history.cycles days) differs from currentDays by more than half, and at low priority.
-- Never tell the user to water a sensor plant whose plantScalePercent is above 0, whatever the calendar says. Never tell them to water at all: the app already does that. You explain why and suggest what to check or change.
+- Never tell the user to water a sensor plant whose plantScalePercent is above 0, whatever the calendar says. Today's watering belongs in the plan of the day, and only for plants the app shows as due.
 - Fertilizing in autumn/winter only if the species really needs it; repotting only with a concrete reason (fast drying, years since lastRepotted for a fast grower).
 
-# Card format
+${cardFormat(language)}`;
+}
+
+/** Il formato delle card, comune al giro quotidiano e al seguito di una risposta. */
+function cardFormat(language: string): string {
+	return `# Card format
 - kind "advice": an observation with what to do. It must not ask anything: the user can't reply to it.
-- kind "question": whenever you ask anything. 2-4 options, short (max 25 characters), mutually exclusive, covering the likely answers. The answer comes back in previousCards tomorrow.
+- kind "question": whenever you ask anything. 2-4 options, short (max 25 characters), mutually exclusive, covering the likely answers; the user can also type a free answer. Right after the answer you get to think about it once more (reply, note, follow-up card).
+- kind "reminder": the plan of the day (what to do today and what's coming). No options; action "none".
 - kind "action": a concrete change to the app's data. Whenever you suggest something this catalog can do ("let's move it to 21 days"), it MUST be an action card with the action filled in — never only in the text of an advice card, or the user has no button to apply it. Catalog (season is required for schedules: use today's season for a change meant for now):
   - set_watering_schedule {season, value: days 1-90}
   - set_fertilizing_schedule {season, value: days 1-180}
   - set_soil_threshold {value: raw % 1-90} — only for plants with a soil sensor and learnedFromWaterings = 0
   - add_health_issue {issueType: pest|disease|fungus, issueName: one of ${JSON.stringify(HEALTH_NAMES)}, text: notes}
   - resolve_health_issue {issueId, text: treatment} — the preferred way to follow up a health issue open for weeks (the user confirms it's gone)
-  - append_note {text: max 300 chars}
+  - append_note {text: max 300 chars} — adds to the USER's notes: only for facts the user would write themselves. Your own conclusions go in memos.
+  - set_plant_info {field: species|location|potSizeCm, text (species, location) or value (pot diameter in cm)} — fill in missing data, normally from the user's answer
   autoApply true only for small, low-risk changes you are confident about (a schedule moved by a day or two, a note); the app may still ask to confirm. Anything about health: autoApply false.
 - plantId: the plant's id for a card about one plant, "all" only for a card about every plant. action: {type: "none"} when the card proposes no change.
-- title: max 40 characters, starting with the plant's name (without the nickname). body: max 280 characters, with the numbers that support it (dates, percentages on the plant's scale, "11 points a day instead of 7"), plain words, no jargon like "raw", "cycle", "signal" or "calibration".
+- title: max 40 characters, starting with the plant's name (without the nickname), except the plan of the day. body: max 280 characters (450 for the plan of the day), with the numbers that support it (dates, percentages on the plant's scale, "11 points a day instead of 7"), plain words, no jargon like "raw", "cycle", "signal" or "calibration".
 - Write title, body and options in ${language}, friendly and concrete.
 - Never invent events (waterings, rain, pests, moves) that are not in the data or in the user's answers, and never propose logging a watering or fertilizing: only the user knows what they did.
 
@@ -498,7 +707,50 @@ Example of a good card, in Italian (for a drying_faster signal on an outdoor ros
 const NO_PLANT = 'all';
 const NO_ACTION = 'none';
 
-function responseSchema(plantIds: string[], issueIds: string[]) {
+function cardSchema(plantIds: string[], issueIds: string[]) {
+	return {
+		type: 'OBJECT',
+		properties: {
+			plantId: { type: 'STRING', enum: [...plantIds, NO_PLANT] },
+			kind: { type: 'STRING', enum: KINDS },
+			title: { type: 'STRING' },
+			body: { type: 'STRING' },
+			options: { type: 'ARRAY', items: { type: 'STRING' }, nullable: true },
+			autoApply: { type: 'BOOLEAN', nullable: true },
+			action: {
+				type: 'OBJECT',
+				properties: {
+					type: { type: 'STRING', enum: [...ACTION_TYPES, NO_ACTION] },
+					season: { type: 'STRING', enum: SEASONS, nullable: true },
+					value: { type: 'NUMBER', nullable: true },
+					issueType: { type: 'STRING', enum: ['pest', 'disease', 'fungus'], nullable: true },
+					issueName: { type: 'STRING', nullable: true },
+					...(issueIds.length > 0 ? { issueId: { type: 'STRING', enum: issueIds, nullable: true } } : {}),
+					field: { type: 'STRING', enum: INFO_FIELDS, nullable: true },
+					text: { type: 'STRING', nullable: true },
+				},
+				required: ['type'],
+			},
+		},
+		required: ['plantId', 'kind', 'title', 'body', 'action'],
+		propertyOrdering: ['plantId', 'kind', 'title', 'body', 'options', 'action', 'autoApply'],
+	};
+}
+
+function memoSchema(plantIds: string[], memoIds: string[]) {
+	return {
+		type: 'OBJECT',
+		properties: {
+			plantId: { type: 'STRING', enum: plantIds },
+			text: { type: 'STRING' },
+			...(memoIds.length > 0 ? { replacesId: { type: 'STRING', enum: memoIds, nullable: true } } : {}),
+		},
+		required: ['plantId', 'text'],
+		propertyOrdering: ['plantId', 'text', 'replacesId'],
+	};
+}
+
+function responseSchema(plantIds: string[], issueIds: string[], memoIds: string[]) {
 	return {
 		type: 'OBJECT',
 		properties: {
@@ -519,38 +771,25 @@ function responseSchema(plantIds: string[], issueIds: string[]) {
 					propertyOrdering: ['plantId', 'status', 'why'],
 				},
 			},
-			cards: {
-				type: 'ARRAY',
-				items: {
-					type: 'OBJECT',
-					properties: {
-						plantId: { type: 'STRING', enum: [...plantIds, NO_PLANT] },
-						kind: { type: 'STRING', enum: KINDS },
-						title: { type: 'STRING' },
-						body: { type: 'STRING' },
-						options: { type: 'ARRAY', items: { type: 'STRING' }, nullable: true },
-						autoApply: { type: 'BOOLEAN', nullable: true },
-						action: {
-							type: 'OBJECT',
-							properties: {
-								type: { type: 'STRING', enum: [...ACTION_TYPES, NO_ACTION] },
-								season: { type: 'STRING', enum: SEASONS, nullable: true },
-								value: { type: 'NUMBER', nullable: true },
-								issueType: { type: 'STRING', enum: ['pest', 'disease', 'fungus'], nullable: true },
-								issueName: { type: 'STRING', nullable: true },
-								...(issueIds.length > 0 ? { issueId: { type: 'STRING', enum: issueIds, nullable: true } } : {}),
-								text: { type: 'STRING', nullable: true },
-							},
-							required: ['type'],
-						},
-					},
-					required: ['plantId', 'kind', 'title', 'body', 'action'],
-					propertyOrdering: ['plantId', 'kind', 'title', 'body', 'options', 'action', 'autoApply'],
-				},
-			},
+			memos: { type: 'ARRAY', items: memoSchema(plantIds, memoIds) },
+			cards: { type: 'ARRAY', items: cardSchema(plantIds, issueIds) },
 		},
 		required: ['review', 'cards'],
-		propertyOrdering: ['review', 'cards'],
+		propertyOrdering: ['review', 'memos', 'cards'],
+	};
+}
+
+/** Il seguito di una risposta: due parole all'utente, al più un appunto e qualche card. */
+function followUpSchema(plantIds: string[], issueIds: string[], memoIds: string[]) {
+	return {
+		type: 'OBJECT',
+		properties: {
+			reply: { type: 'STRING' },
+			memo: { ...memoSchema(plantIds, memoIds), nullable: true },
+			cards: { type: 'ARRAY', items: cardSchema(plantIds, issueIds) },
+		},
+		required: ['reply', 'cards'],
+		propertyOrdering: ['reply', 'memo', 'cards'],
 	};
 }
 
@@ -560,6 +799,12 @@ interface RawReview {
 	plantId?: string;
 	status?: string;
 	why?: string;
+}
+
+interface RawMemo {
+	plantId?: string;
+	text?: string;
+	replacesId?: string | null;
 }
 
 interface RawCard {
@@ -590,10 +835,14 @@ interface GeminiResponse {
 	usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
 }
 
-function schemaForCurrentPlants() {
+/** Gli id che lo schema accetta, presi dai dati di adesso: il modello può scegliere solo quelli. */
+function currentIds() {
 	const plants = store.getPlants();
-	const issueIds = plants.flatMap((p) => (p.healthIssues ?? []).filter((i) => !i.resolvedDate).map((i) => i.id));
-	return responseSchema(plants.map((p) => p.id), issueIds);
+	return {
+		plantIds: plants.map((p) => p.id),
+		issueIds: plants.flatMap((p) => (p.healthIssues ?? []).filter((i) => !i.resolvedDate).map((i) => i.id)),
+		memoIds: load().memos.filter((m) => !m.editedByUser && store.getPlant(m.plantId)).map((m) => m.id),
+	};
 }
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -604,16 +853,22 @@ function resolvePlant(raw: string | null | undefined): Plant | undefined {
 	return store.getPlant(raw) ?? store.getPlant(raw.match(UUID_RE)?.[0] ?? '');
 }
 
-async function requestGemini(context: unknown, thinking: Record<string, unknown> | undefined): Promise<Response> {
+interface GeminiRequest {
+	system: string;
+	context: unknown;
+	schema: unknown;
+}
+
+async function requestGemini(req: GeminiRequest, thinking: Record<string, unknown> | undefined): Promise<Response> {
 	return fetch(`${API_BASE}/${encodeURIComponent(config.geminiModel)}:generateContent`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.geminiApiKey },
 		body: JSON.stringify({
-			systemInstruction: { parts: [{ text: systemInstruction() }] },
-			contents: [{ role: 'user', parts: [{ text: JSON.stringify(context) }] }],
+			systemInstruction: { parts: [{ text: req.system }] },
+			contents: [{ role: 'user', parts: [{ text: JSON.stringify(req.context) }] }],
 			generationConfig: {
 				responseMimeType: 'application/json',
-				responseSchema: schemaForCurrentPlants(),
+				responseSchema: req.schema,
 				temperature: 0.3,
 				// È un tetto, non un costo: si pagano i token usati (~500 per un giro).
 				// Largo perché un modello che ragiona comunque non resti senza spazio.
@@ -625,16 +880,17 @@ async function requestGemini(context: unknown, thinking: Record<string, unknown>
 	});
 }
 
-async function callGemini(context: unknown): Promise<RawCard[]> {
+/** Una richiesta a Gemini, con la risposta già letta come JSON. */
+async function callGemini<T>(req: GeminiRequest, label: string): Promise<T> {
 	const thinking = thinkingConfig(config.geminiModel);
-	let res = await requestGemini(context, thinking);
+	let res = await requestGemini(req, thinking);
 	// Un modello che non accetta quell'impostazione rifiuta la richiesta senza
 	// generare niente (quindi senza costo): si riprova una volta senza.
 	if (res.status === 400 && thinking) {
 		const detail = await res.text().catch(() => '');
 		if (!/think/i.test(detail)) throw new Error(`Gemini HTTP 400: ${detail.slice(0, 300)}`);
 		console.warn(`[Assistant] ${config.geminiModel} rejected thinkingConfig, retrying without it`);
-		res = await requestGemini(context, undefined);
+		res = await requestGemini(req, undefined);
 	}
 	if (!res.ok) {
 		const detail = (await res.text().catch(() => '')).slice(0, 300);
@@ -643,23 +899,41 @@ async function callGemini(context: unknown): Promise<RawCard[]> {
 	const data = (await res.json()) as GeminiResponse;
 	const usage = data.usageMetadata;
 	if (usage) {
-		console.log(`[Assistant] Tokens: ${usage.promptTokenCount ?? '?'} in, ${usage.candidatesTokenCount ?? '?'} out, ${usage.thoughtsTokenCount ?? 0} thinking`);
+		console.log(`[Assistant] ${label} tokens: ${usage.promptTokenCount ?? '?'} in, ${usage.candidatesTokenCount ?? '?'} out, ${usage.thoughtsTokenCount ?? 0} thinking`);
 	}
 	const finish = data.candidates?.[0]?.finishReason;
 	const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
 	if (finish === 'MAX_TOKENS') throw new Error('Gemini response cut off (MAX_TOKENS): try a model that thinks less');
 	if (!text) throw new Error(`Gemini returned no content (${finish ?? 'unknown'})`);
 	try {
-		const parsed = JSON.parse(text) as { review?: RawReview[]; cards?: RawCard[] };
-		// La revisione serve al modello per ragionare; qui finisce solo nel log,
-		// per capire dopo perché ha scritto (o non scritto) una card.
-		for (const r of Array.isArray(parsed.review) ? parsed.review : []) {
-			if (r.status && r.status !== 'ok') console.log(`[Assistant] review ${store.getPlant(r.plantId ?? '')?.name ?? r.plantId}: ${r.status} — ${r.why ?? ''}`);
-		}
-		return Array.isArray(parsed.cards) ? parsed.cards : [];
+		return JSON.parse(text) as T;
 	} catch (err) {
 		throw new Error(`Gemini returned invalid JSON (${finish ?? 'unknown'}): ${(err as Error).message}`);
 	}
+}
+
+interface DailyResponse {
+	review?: RawReview[];
+	memos?: RawMemo[];
+	cards?: RawCard[];
+}
+
+async function callDaily(context: unknown): Promise<{ cards: RawCard[]; memos: RawMemo[] }> {
+	const ids = currentIds();
+	const parsed = await callGemini<DailyResponse>({
+		system: systemInstruction(),
+		context,
+		schema: responseSchema(ids.plantIds, ids.issueIds, ids.memoIds),
+	}, 'daily');
+	// La revisione serve al modello per ragionare; qui finisce solo nel log,
+	// per capire dopo perché ha scritto (o non scritto) una card.
+	for (const r of Array.isArray(parsed.review) ? parsed.review : []) {
+		if (r.status && r.status !== 'ok') console.log(`[Assistant] review ${store.getPlant(r.plantId ?? '')?.name ?? r.plantId}: ${r.status} — ${r.why ?? ''}`);
+	}
+	return {
+		cards: Array.isArray(parsed.cards) ? parsed.cards : [],
+		memos: Array.isArray(parsed.memos) ? parsed.memos : [],
+	};
 }
 
 // ── Validazione e azioni ────────────────────────────────────────────────────
@@ -696,6 +970,13 @@ function validateAction(raw: RawCard['action'], plant: Plant | undefined): Assis
 		case 'append_note': {
 			const text = cleanText(raw.text, 300);
 			return text ? { type, text } : null;
+		}
+		case 'set_plant_info': {
+			const field = raw.field as AssistantInfoField;
+			if (!INFO_FIELDS.includes(field)) return null;
+			if (field === 'potSizeCm') return value != null && value >= 3 && value <= 200 ? { type, field, value } : null;
+			const text = cleanText(raw.text, 60);
+			return text ? { type, field, text } : null;
 		}
 	}
 }
@@ -781,6 +1062,12 @@ function applyAction(plantId: string, action: AssistantAction): unknown {
 				notes: plant.notes ? `${plant.notes}\n${action.text}` : action.text,
 			});
 			break;
+		case 'set_plant_info':
+			previous = plant[action.field!] ?? null;
+			updated = store.updatePlant(plantId, {
+				[action.field!]: action.field === 'potSizeCm' ? action.value : action.text,
+			});
+			break;
 	}
 	if (updated) afterPlantChange(updated);
 	return previous;
@@ -829,6 +1116,12 @@ function undoAction(plantId: string, action: AssistantAction, previous: unknown)
 		case 'append_note':
 			updated = store.updatePlant(plantId, { notes: (previous as string | null) ?? undefined });
 			break;
+		case 'set_plant_info':
+			// species e location sono stringhe obbligatorie: "vuoto" è la stringa vuota.
+			updated = store.updatePlant(plantId, {
+				[action.field!]: action.field === 'potSizeCm' ? (previous as number | null) ?? undefined : (previous as string | null) ?? '',
+			});
+			break;
 	}
 	if (updated) afterPlantChange(updated);
 }
@@ -856,6 +1149,8 @@ function toCard(raw: RawCard, now: string): AssistantCard | null {
 		if (options.length >= 2) card.options = options;
 		else kind = card.kind = 'advice';
 	}
+	// Un promemoria è da fare oggi, non propone cambi: niente pulsanti.
+	if (kind === 'reminder') return card;
 
 	// Una proposta compilata vale come azione anche se il modello l'ha etichettata
 	// come consiglio: il pulsante serve proprio lì.
@@ -893,8 +1188,8 @@ function ageCards(now: number): void {
 	for (const card of s.cards) {
 		if (card.status !== 'open') continue;
 		const age = now - new Date(card.createdAt).getTime();
-		// Un consiglio vale per il giorno in cui è dato; domande e azioni aspettano un po'.
-		if (card.kind === 'advice' || age > OPEN_CARD_MAX_AGE_MS) {
+		// Consigli e promemoria valgono per il giorno in cui sono dati; domande e azioni aspettano un po'.
+		if (card.kind === 'advice' || card.kind === 'reminder' || age > OPEN_CARD_MAX_AGE_MS) {
 			card.status = 'dismissed';
 			card.updatedAt = nowIso;
 		}
@@ -914,14 +1209,24 @@ export async function runAssistant(trigger: 'daily' | 'manual'): Promise<Assista
 	publishState();
 	try {
 		const context = buildContext(now);
-		const raw = await callGemini(context);
+		const raw = await callDaily(context);
 		const nowIso = new Date().toISOString();
 		ageCards(now);
-		const cards = raw.slice(0, MAX_CARDS_PER_RUN).map((c) => toCard(c, nowIso)).filter((c): c is AssistantCard => c != null);
+		const cards = raw.cards.slice(0, MAX_CARDS_PER_RUN).map((c) => toCard(c, nowIso)).filter((c): c is AssistantCard => c != null);
+		// Un nuovo piano del giorno ("Chiedi ora" nello stesso giorno) sostituisce il precedente.
+		if (cards.some((c) => c.kind === 'reminder')) {
+			for (const old of s.cards) {
+				if (old.kind === 'reminder' && old.status === 'open') {
+					old.status = 'dismissed';
+					old.updatedAt = nowIso;
+				}
+			}
+		}
 		s.cards = [...cards, ...s.cards];
+		const memos = raw.memos.filter((m) => saveMemo(m, nowIso)).length;
 		s.lastRunAt = nowIso;
 		s.lastError = null;
-		console.log(`[Assistant] ${trigger} run: ${cards.length} card(s)`);
+		console.log(`[Assistant] ${trigger} run: ${cards.length} card(s), ${memos} note(s)`);
 	} catch (err) {
 		s.lastError = (err as Error).message;
 		// Anche un giro fallito conta come fatto: niente nuovi tentativi (e costi) fino a domani.
@@ -986,11 +1291,149 @@ function touch(card: AssistantCard): AssistantState {
 
 export function answerCard(id: string, answer: string): AssistantState {
 	const card = findCard(id);
-	const text = cleanText(answer, 120);
+	// Anche risposte scritte a mano, non solo le opzioni: un po' più di spazio.
+	const text = cleanText(answer, 300);
 	if (!text) throw new Error('BAD_REQUEST');
 	card.answer = text;
 	card.status = 'answered';
+	delete card.followUp;
+	if (canFollowUp()) {
+		card.followUpPending = true;
+		void followUp(card.id);
+	}
 	return touch(card);
+}
+
+// ── Appunti ─────────────────────────────────────────────────────────────────
+
+/**
+ * Salva (o aggiorna) un appunto dell'assistente. Uno corretto dall'utente non si
+ * riscrive: l'aggiornamento diventa un appunto nuovo. Oltre il tetto per pianta
+ * esce il più vecchio fra quelli non toccati dall'utente.
+ */
+function saveMemo(raw: RawMemo | null | undefined, nowIso: string, cardId?: string): boolean {
+	const plant = resolvePlant(raw?.plantId);
+	const text = cleanText(raw?.text, MEMO_MAX_CHARS);
+	if (!plant || !text) return false;
+	const s = load();
+	const existing = raw?.replacesId ? s.memos.find((m) => m.id === raw.replacesId && m.plantId === plant.id && !m.editedByUser) : undefined;
+	if (existing) {
+		existing.text = text;
+		existing.updatedAt = nowIso;
+		if (cardId) existing.cardId = cardId;
+		return true;
+	}
+	if (s.memos.some((m) => m.plantId === plant.id && m.text === text)) return false;
+	s.memos.unshift({ id: randomUUID(), plantId: plant.id, text, createdAt: nowIso, updatedAt: nowIso, cardId });
+	const mine = s.memos.filter((m) => m.plantId === plant.id);
+	if (mine.length > MAX_MEMOS_PER_PLANT) {
+		const drop = [...mine].reverse().find((m) => !m.editedByUser) ?? mine[mine.length - 1];
+		s.memos = s.memos.filter((m) => m !== drop);
+	}
+	return true;
+}
+
+/** L'utente corregge un appunto: da qui in poi vale come un fatto. Testo vuoto = cancella. */
+export function updateMemo(id: string, text: string): AssistantState {
+	const s = load();
+	const memo = s.memos.find((m) => m.id === id);
+	if (!memo) throw new Error('NOT_FOUND');
+	const clean = cleanText(text, MEMO_MAX_CHARS * 2);
+	if (!clean) return deleteMemo(id);
+	memo.text = clean;
+	memo.editedByUser = true;
+	memo.updatedAt = new Date().toISOString();
+	save();
+	publishState();
+	return getAssistantState();
+}
+
+export function deleteMemo(id: string): AssistantState {
+	const s = load();
+	if (!s.memos.some((m) => m.id === id)) throw new Error('NOT_FOUND');
+	s.memos = s.memos.filter((m) => m.id !== id);
+	save();
+	publishState();
+	return getAssistantState();
+}
+
+// ── Seguito di una risposta ─────────────────────────────────────────────────
+
+function canFollowUp(): boolean {
+	if (!isAssistantEnabled()) return false;
+	const s = load();
+	const today = new Date().toDateString();
+	if (s.followUps.day !== today) s.followUps = { day: today, count: 0 };
+	return s.followUps.count < MAX_FOLLOWUPS_PER_DAY;
+}
+
+function followUpInstruction(): string {
+	const language = config.lang === 'en' ? 'English' : 'Italian';
+	return `${persona()}
+
+Earlier you asked the owner a question about their plants; they just answered. Think about the answer now, in one go, against what the plant's sensors and history show, and reply with:
+- reply: what you make of it, in the first person, addressed to the owner, max 280 characters, in ${language}. Concrete: what it means for the plant given its data, and what you'll do or what they should do or watch ("Allora è il termosifone: lo vedo dall'aria al 35%. Spostala di un metro e io guardo se rallenta"). If the answer settles it, say so briefly. No greetings, no "thanks for answering".
+- memo: a note to remember on that plant (shown on the plant's page, the user can edit or delete it), or null if there is nothing worth keeping. A statement in ${language}, max ${MEMO_MAX_CHARS} characters, e.g. "In inverno la innaffi ogni ~3 settimane di proposito: non è dimenticanza." To update one of the plant's yourNotes set replacesId to its id (never one with editedByUser). Never a note on a plant other than the one the answer is about.
+- cards: 0 to 2 follow-up cards, only when the answer calls for one: an action that turns the answer into a change (e.g. the user chose a winter pause → set_watering_schedule for winter; the user gave the species → set_plant_info), or one more question when the answer opened a new doubt. Usually none: don't re-ask what was just answered.
+
+The input: today, season, question (your card: kind, title, body, options, and the user's answer — options are suggestions, the answer can be free text), plant (the plant it's about, or null for a card about all plants; then plants lists them briefly), recentCards about the same plant.
+The answer is a fact from the user: trust it over the data. Never invent events.
+
+${inputGuide()}
+
+${cardFormat(language)}`;
+}
+
+interface FollowUpResponse {
+	reply?: string;
+	memo?: RawMemo | null;
+	cards?: RawCard[];
+}
+
+async function followUp(cardId: string): Promise<void> {
+	const s = load();
+	s.followUps.count++;
+	const card = s.cards.find((c) => c.id === cardId);
+	if (!card) return;
+	const now = Date.now();
+	const plant = card.plantId ? store.getPlant(card.plantId) : undefined;
+	const context = {
+		today: new Date(now).toISOString().slice(0, 10),
+		season: getCurrentSeason(),
+		question: { kind: card.kind, title: card.title, body: card.body, options: card.options, answer: card.answer },
+		plant: plant ? describePlant(plant, now) : null,
+		plants: plant ? undefined : store.getPlants().map((p) => ({ id: p.id, name: p.name, species: p.species || undefined, location: p.location || undefined })),
+		recentCards: s.cards
+			.filter((c) => c.id !== card.id && c.plantId === card.plantId && now - new Date(c.createdAt).getTime() < CONTEXT_CARDS_MS)
+			.slice(0, 8)
+			.map((c) => ({ date: day(c.createdAt), title: c.title, status: c.status, answer: c.answer, yourReply: c.followUp })),
+	};
+	try {
+		const ids = currentIds();
+		const res = await callGemini<FollowUpResponse>({
+			system: followUpInstruction(),
+			context,
+			schema: followUpSchema(ids.plantIds, ids.issueIds, ids.memoIds),
+		}, 'follow-up');
+		const nowIso = new Date().toISOString();
+		// Nel frattempo l'utente può aver cambiato risposta: vale l'ultima.
+		if (card.answer !== context.question.answer) return;
+		card.followUp = cleanText(res.reply, 600) || undefined;
+		// L'appunto va sulla pianta della domanda, anche se il modello indica un'altra.
+		if (res.memo && plant) saveMemo({ ...res.memo, plantId: plant.id }, nowIso, card.id);
+		const cards = (Array.isArray(res.cards) ? res.cards : []).slice(0, 2)
+			.map((c) => toCard(c, nowIso))
+			.filter((c): c is AssistantCard => c != null);
+		s.cards = [...cards, ...s.cards];
+		console.log(`[Assistant] follow-up on "${card.title}": ${res.memo ? 'note, ' : ''}${cards.length} card(s)`);
+	} catch (err) {
+		console.error('[Assistant] Follow-up failed:', (err as Error).message);
+	} finally {
+		if (card.answer === context.question.answer) delete card.followUpPending;
+		card.updatedAt = new Date().toISOString();
+		save();
+		publishState();
+	}
 }
 
 export function applyCard(id: string): AssistantState {

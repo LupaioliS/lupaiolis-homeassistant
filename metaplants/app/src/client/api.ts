@@ -81,6 +81,10 @@ export const api = {
 		request<AssistantState>(`/assistant/cards/${encodeURIComponent(id)}/answer`, { method: 'POST', body: JSON.stringify({ answer }) }),
 	assistantCardAction: (id: string, verb: 'apply' | 'undo' | 'dismiss') =>
 		request<AssistantState>(`/assistant/cards/${encodeURIComponent(id)}/${verb}`, { method: 'POST' }),
+	updateAssistantMemo: (id: string, text: string) =>
+		request<AssistantState>(`/assistant/memos/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ text }) }),
+	deleteAssistantMemo: (id: string) =>
+		request<AssistantState>(`/assistant/memos/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 	acknowledgeSoilJump: (plantId: string) =>
 		request<{ success: boolean }>(`/plants/${encodeURIComponent(plantId)}/ack-soil-jump`, { method: 'POST' }),
 };

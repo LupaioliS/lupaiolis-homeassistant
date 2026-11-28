@@ -1,5 +1,5 @@
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
-import { answerCard, applyCard, dismissCard, getAssistantState, runAssistant, undoCard } from '../assistant';
+import { answerCard, applyCard, deleteMemo, dismissCard, getAssistantState, runAssistant, undoCard, updateMemo } from '../assistant';
 
 function fail(reply: FastifyReply, err: unknown) {
 	const message = (err as Error).message;
@@ -23,6 +23,22 @@ export const assistantRoutes: FastifyPluginAsync = async (fastify) => {
 	fastify.post<{ Params: { id: string }; Body: { answer: string } }>('/assistant/cards/:id/answer', async (request, reply) => {
 		try {
 			return answerCard(request.params.id, request.body?.answer);
+		} catch (err) {
+			return fail(reply, err);
+		}
+	});
+
+	fastify.put<{ Params: { id: string }; Body: { text: string } }>('/assistant/memos/:id', async (request, reply) => {
+		try {
+			return updateMemo(request.params.id, request.body?.text ?? '');
+		} catch (err) {
+			return fail(reply, err);
+		}
+	});
+
+	fastify.delete<{ Params: { id: string } }>('/assistant/memos/:id', async (request, reply) => {
+		try {
+			return deleteMemo(request.params.id);
 		} catch (err) {
 			return fail(reply, err);
 		}

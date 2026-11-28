@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Plant, PlantAction, WaterSource, WaterAmount, SoilFeel, HealthIssue, HealthIssueType, PestType, DiseaseType, FungusType, SeasonalSchedule, PlantReadings, WateringPrediction } from '../../shared/types';
+import type { AssistantMemo, AssistantState, Plant, PlantAction, WaterSource, WaterAmount, SoilFeel, HealthIssue, HealthIssueType, PestType, DiseaseType, FungusType, SeasonalSchedule, PlantReadings, WateringPrediction } from '../../shared/types';
 import { t } from '../i18n';
 import { api } from '../api';
 import { computeSeasonalSuggestions, getCurrentSeason } from '../season';
@@ -12,6 +12,7 @@ import { WaterSplashEffect, DROPLET_FALL_DURATION_S, DROPLET_STAGGER_S, DROPLET_
 import { WaterFillOverlay, FILL_DURATION_MS, type FillTarget } from './WaterFillOverlay';
 import { FertilizeSproutEffect, SPROUT_DURATION_MS } from './FertilizeSproutEffect';
 import { SoilHistoryChart } from './SoilHistoryChart';
+import { AssistantMemos } from './AssistantMemos';
 
 interface PlantCardProps {
 	plant: Plant;
@@ -25,6 +26,9 @@ interface PlantCardProps {
 	onEdit: () => void;
 	onRefresh: () => void;
 	onPatch: (plant: Plant) => void;
+	/** Appunti dell'assistente su questa pianta (vuoto se l'assistente è spento). */
+	assistantMemos?: AssistantMemo[];
+	onAssistantChange?: (state: AssistantState) => void;
 }
 
 // Stessi simboli del selettore nel dialog dell'acqua e dei marker sul grafico.
@@ -276,7 +280,7 @@ function ActionButton({ disabled: initialDisabled, className, onClick, label }: 
 	);
 }
 
-export function PlantCard({ plant, readings, actions, anchorId, onWater, onFertilize, onEdit, onRefresh, onPatch }: PlantCardProps) {
+export function PlantCard({ plant, readings, actions, anchorId, onWater, onFertilize, onEdit, onRefresh, onPatch, assistantMemos, onAssistantChange }: PlantCardProps) {
 	const [showHealth, setShowHealth] = useState(false);
 	const [showProducts, setShowProducts] = useState(false);
 	const [issueType, setIssueType] = useState<HealthIssueType>('pest');
@@ -857,6 +861,8 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 			{plant.notes && (
 				<p style={{ fontSize: '0.85rem', color: '#666', marginBottom: 12 }}>{plant.notes}</p>
 			)}
+
+			{assistantMemos && onAssistantChange && <AssistantMemos memos={assistantMemos} onChange={onAssistantChange} />}
 
 			<div className="actions">
 				<div ref={waterButtonRef} className="action-btn-measure-wrap">
