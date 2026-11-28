@@ -30,7 +30,7 @@ function readPollSeconds(raw: unknown): number {
 	return Math.min(MAX_POLL_SECONDS, Math.max(MIN_POLL_SECONDS, Math.round(value)));
 }
 
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash-lite';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const DEFAULT_ASSISTANT_HOUR = 8;
 
 function readHour(raw: unknown): number {

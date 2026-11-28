@@ -441,7 +441,7 @@ bigger changes — waits for **Apply**. The model can ask to auto-apply, but the
 add-on decides.
 
 It's built to cost little: a single request per day, plain data (no photos) as
-compact JSON, a fixed JSON response, and `gemini-2.5-flash-lite` by default
+compact JSON, a fixed JSON response, and `gemini-3.5-flash-lite` by default
 (`gemini_model` to change it). With 14 plants a check is about 3,500 input
 tokens — usually inside the free tier. "Ask now" runs an extra check, at most
 once every 10 minutes. Without a key the assistant is simply off. Cards live in

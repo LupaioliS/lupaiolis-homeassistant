@@ -27,7 +27,7 @@ ENV HA_DISCOVERY_PREFIX=homeassistant
 ENV METAPLANTS_LANG=it
 ENV SENSOR_POLL_SECONDS=20
 ENV GEMINI_API_KEY=
-ENV GEMINI_MODEL=gemini-2.5-flash-lite
+ENV GEMINI_MODEL=gemini-3.5-flash-lite
 ENV ASSISTANT_HOUR=8
 
 CMD [ "node", "dist/server/index.js" ]

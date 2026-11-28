@@ -746,7 +746,10 @@ function memoSchema(plantIds: string[], memoIds: string[]) {
 			...(memoIds.length > 0 ? { replacesId: { type: 'STRING', enum: memoIds, nullable: true } } : {}),
 		},
 		required: ['plantId', 'text'],
-		propertyOrdering: ['plantId', 'text', 'replacesId'],
+		// propertyOrdering deve nominare solo proprietà che esistono: con un nome in
+		// più Gemini risponde 404 "Requested entity was not found" (!), non 400.
+		// Senza appunti sostituibili replacesId non c'è, quindi neanche qui.
+		propertyOrdering: memoIds.length > 0 ? ['plantId', 'text', 'replacesId'] : ['plantId', 'text'],
 	};
 }
 

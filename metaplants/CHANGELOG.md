@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.16.1
+
+**Assistant fixed: every check failed with *Gemini HTTP 404: Requested entity was not found*.** The response format introduced in 1.16.0 listed a field (the note to replace) that isn't there while the assistant has no notes yet, and Gemini answers that with a misleading 404 rather than a format error. Checks and replies work again; once the first notes exist the field is there and the format is consistent anyway.
+
+**Default Gemini model is now `gemini-3.5-flash-lite`.** Google no longer serves `gemini-2.5-flash-lite` (it's still in the model list, but every request gets a 404). This only matters for new installs: Home Assistant keeps the options saved at install time, so if your **gemini_model** says `gemini-2.5-flash-lite`, change it by hand.
+
 ## 1.16.0
 
 **Assistant: it thinks about your answers right away, keeps notes on each plant, reminds and asks.** Until now an answer only reached it the next day, and it mostly talked about schedules.
