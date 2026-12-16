@@ -14,7 +14,7 @@ import { store, UPLOADS_DIR, ensureUploadsDir } from './store';
 import { addClient } from './events';
 import { config } from './config';
 import { registerAuth } from './auth';
-
+import { startSeasonCheck, stopSeasonCheck } from './seasonStart';
 import { startScheduler, stopScheduler } from './scheduler';
 import { startSensorPolling, stopSensorPolling, setOnReadingsUpdated, setOnSoilJump, migrateLegacySensorHistory } from './sensors';
 import { loadHistory, startHistoryPersistence, stopHistoryPersistence } from './history';
@@ -97,6 +97,7 @@ async function start() {
 	// HA sensor polling is independent of MQTT — must start even if MQTT is unreachable.
 	setOnSoilJump(notifySoilJump);
 	startSensorPolling();
+	startSeasonCheck();
 	startAssistant();
 	startPush();
 
@@ -107,6 +108,7 @@ async function start() {
 
 async function shutdown() {
 	stopScheduler();
+	stopSeasonCheck();
 	stopAssistant();
 	stopPush();
 	stopSensorPolling();

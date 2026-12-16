@@ -285,6 +285,8 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 	const soilNeedsWater = water.soilNeedsWater;
 	// % sulla scala della pianta: quando c'è è lei a comandare, e la grezza scala a margine.
 	const normalizedSoil = water.soil.normalized;
+	// Solo quando chiede acqua: è lì che un sensore spostato fa innaffiare una pianta bagnata.
+	const sensorMoved = soilNeedsWater ? prediction?.sensorDrop : undefined;
 	const lastCheck = water.due.check;
 
 	const waterInfo = [
@@ -726,6 +728,15 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 					>
 						📈
 					</button>
+				</div>
+			)}
+
+			{sensorMoved && (
+				<div className="amount-feedback moved">
+					{t('prediction.sensorMoved')
+						.replace('{date}', formatShortDateTime(new Date(sensorMoved.at).getTime()))
+						.replace('{from}', String(Math.round(sensorMoved.from)))
+						.replace('{to}', String(Math.round(sensorMoved.to)))}
 				</div>
 			)}
 

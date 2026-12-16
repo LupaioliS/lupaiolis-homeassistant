@@ -3,6 +3,9 @@ import type { Plant, Season, SeasonalSchedule, SoilFeel } from './types';
 export const HOUR_MS = 60 * 60 * 1000;
 export const DAY_MS = 24 * HOUR_MS;
 
+/** Il programma acqua di una pianta appena creata: un valore uguale a questo non l'ha scelto nessuno. */
+export const DEFAULT_WATERING_SCHEDULE: SeasonalSchedule = { spring: 3, summer: 2, autumn: 5, winter: 7 };
+
 export function getSeasonForDate(date: Date): Season {
 	const month = date.getMonth();
 	if (month >= 2 && month <= 4) return 'spring';

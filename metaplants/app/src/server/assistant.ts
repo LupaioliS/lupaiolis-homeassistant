@@ -8,6 +8,7 @@ import type {
 	AssistantCardKind,
 	AssistantInfoField,
 	AssistantMemo,
+	AssistantMemoTopic,
 	AssistantState,
 	HealthIssueType,
 	Plant,
@@ -16,7 +17,7 @@ import type {
 	SeasonalSchedule,
 	Season,
 } from '../shared/types';
-import { describeDue, describeWaterDue, getCurrentSeason, getIntervalForSeason } from '../shared/schedule';
+import { DEFAULT_WATERING_SCHEDULE, describeDue, describeWaterDue, getCurrentSeason, getIntervalForSeason } from '../shared/schedule';
 import { assessSoil } from '../shared/soil';
 import { config } from './config';
 import { store } from './store';
@@ -25,7 +26,7 @@ import { getReadings } from './sensors';
 import { publishPlant } from './mqtt';
 import { getSamples, type Sample } from './history';
 import { wettingTimes } from './predict';
-import { findRises, samplePeak, sampleTrough } from '../shared/soil';
+import { findDrops, findRises, samplePeak, sampleTrough } from '../shared/soil';
 
 /**
  * L'assistente: un controllo al giorno con Gemini, che risponde con delle card
@@ -109,14 +110,18 @@ const ACTION_TYPES: AssistantActionType[] = [
 	'resolve_health_issue',
 	'append_note',
 	'set_plant_info',
+	'update_memo',
 ];
+const MEMO_TOPICS: AssistantMemoTopic[] = ['rhythm', 'other'];
+// Appunti che un giro può cancellare: di più sarebbe un ripensamento generale, non una pulizia.
+const MAX_MEMO_DROPS_PER_RUN = 6;
 const INFO_FIELDS: AssistantInfoField[] = ['species', 'location', 'potSizeCm'];
 const HEALTH_NAMES: Record<HealthIssueType, string[]> = {
 	pest: ['aphids', 'spider_mites', 'mealybugs', 'scale', 'whiteflies', 'thrips', 'fungus_gnats', 'slugs'],
 	disease: ['powdery_mildew', 'root_rot', 'leaf_spot', 'botrytis', 'rust', 'black_spot', 'downy_mildew'],
 	fungus: ['fusarium', 'pythium', 'phytophthora', 'alternaria', 'cercospora', 'anthracnose'],
 };
-const DEFAULT_WATERING: SeasonalSchedule = { spring: 3, summer: 2, autumn: 5, winter: 7 };
+const DEFAULT_WATERING = DEFAULT_WATERING_SCHEDULE;
 const DEFAULT_FERTILIZING: SeasonalSchedule = { spring: 14, summer: 14, autumn: 30, winter: 60 };
 
 interface PersistedState {
@@ -147,6 +152,8 @@ function load(): PersistedState {
 			};
 			// Un seguito interrotto da un riavvio non arriverà più.
 			for (const card of state.cards) delete card.followUpPending;
+			// Prima della 1.18.1 gli appunti non avevano un tema.
+			for (const memo of state.memos) memo.topic ??= /asciug|punti|ciclo|dries|drying|points|cycle/i.test(memo.text) && /\d/.test(memo.text) ? 'rhythm' : 'other';
 			return state;
 		}
 	} catch (err) {
@@ -211,6 +218,10 @@ interface SoilCycle {
 	days: number;
 	ongoing: boolean;
 	rate: number | null;
+	/** Il sensore si è mosso durante il ciclo: la differenza fra inizio e fine non è asciugatura. */
+	moved: boolean;
+	/** Velocità nei soli primi `days` giorni, per confrontare cicli di durata diversa. */
+	rateIn: (days: number) => number | null;
 }
 
 const md = (t: number) => new Date(t).toISOString().slice(5, 10);
@@ -253,7 +264,9 @@ function soilTrend(plant: Plant, now: number, waterTimes: number[], wetPoint: nu
 	// pendenza); qui il ciclo deve cominciare dalla risalita, se c'è, o il ciclo
 	// prima finisce con letture già bagnate e l'acqua sembra non essere arrivata
 	// (Artemisia: risalita al mattino, acqua registrata alle 22).
-	const rises = findRises(soil, plant.sensors?.soilJumpDelta).map((i) => soil[i].t);
+	const riseIndexes = findRises(soil, plant.sensors?.soilJumpDelta);
+	const rises = riseIndexes.map((i) => soil[i].t);
+	const drops = findDrops(soil, riseIndexes);
 	const wettings = wettingTimes(soil, recentWaters, plant.sensors?.soilJumpDelta)
 		.map((t) => rises.find((r) => r <= t && t - r <= LOGGED_RISE_MS) ?? t)
 		.filter((t) => t >= since);
@@ -272,6 +285,7 @@ function soilTrend(plant: Plant, now: number, waterTimes: number[], wetPoint: nu
 		const from = !isWetting ? inCycle[0].v : settle.length > 0 ? median(settle) : null;
 		const fromAt = isWetting ? start + SETTLE_FROM_MS : inCycle[0].t;
 		const spanDays = Math.max(0, (last.t - fromAt) / DAY_MS);
+		const moved = drops.some((d) => d.t >= start && d.t < end);
 		cycles.push({
 			start,
 			// watered = acqua registrata, unlogged_rise = il sensore ha visto acqua che nessuno ha registrato
@@ -280,7 +294,13 @@ function soilTrend(plant: Plant, now: number, waterTimes: number[], wetPoint: nu
 			to: last.v,
 			days: spanDays,
 			ongoing: i === starts.length - 1,
-			rate: from != null && spanDays >= 0.5 ? (from - last.v) / spanDays : null,
+			rate: from != null && spanDays >= 0.5 && !moved ? (from - last.v) / spanDays : null,
+			moved,
+			rateIn: (span) => {
+				const until = inCycle.filter((s) => s.t <= fromAt + span * DAY_MS).pop();
+				const elapsed = until ? (until.t - fromAt) / DAY_MS : 0;
+				return from != null && until && elapsed >= 0.5 && !moved ? (from - until.v) / elapsed : null;
+			},
 		});
 	});
 
@@ -294,8 +314,15 @@ function soilTrend(plant: Plant, now: number, waterTimes: number[], wetPoint: nu
 			days: round1(c.days),
 			ongoing: c.ongoing || undefined,
 			ratePerDay: round1(c.rate),
+			sensorMoved: c.moved || undefined,
 		})),
-		signals: soilSignals(soil, cycles, wetPoint, now),
+		signals: [
+			...soilSignals(soil, cycles, wetPoint, now),
+			// Solo nel ciclo in corso: dopo l'acqua la lettura riparte e non è più una notizia.
+			...drops
+				.filter((d) => d.t >= (cycles[cycles.length - 1]?.start ?? 0))
+				.map((d) => `sudden_drop: on ${md(d.t)} the reading fell from ${round0(d.from)} to ${round0(d.to)} within an hour — soil can't dry that fast, the sensor was probably touched or pulled out`),
+		],
 	};
 }
 
@@ -315,13 +342,21 @@ function soilSignals(soil: Sample[], cycles: SoilCycle[], wetPoint: number | nul
 	const rated = cycles.filter((c) => c.by !== 'window_start' && c.rate != null && c.days >= MIN_RATED_CYCLE_DAYS);
 	if (rated.length >= 2) {
 		const latest = rated[rated.length - 1];
-		const usual = median(rated.slice(0, -1).map((c) => c.rate!));
+		// A parità di giorni dall'acqua: i primi giorni scendono sempre più in fretta, e un
+		// ciclo appena iniziato confrontato con cicli interi sembrava ogni volta accelerato
+		// (Monica: "+81%" al quarto giorno, e l'appunto "asciuga in 10-14 giorni" invece di 24).
+		const pairs = rated.slice(0, -1).map((c) => {
+			const span = Math.min(c.days, latest.days);
+			return { before: c.rateIn(span) ?? c.rate!, now: latest.rateIn(span) ?? latest.rate! };
+		});
+		const usual = median(pairs.map((p) => p.before));
+		const current = median(pairs.map((p) => p.now));
 		// Anche in assoluto: 2 punti/giorno contro 1.4 è +43% ma è rumore del sensore.
-		if (usual > 0.3 && Math.abs(latest.rate! - usual) >= MIN_RATE_DIFF) {
-			const ratio = latest.rate! / usual;
+		if (usual > 0.3 && Math.abs(current - usual) >= MIN_RATE_DIFF) {
+			const ratio = current / usual;
 			const pct = Math.round((ratio - 1) * 100);
 			const cooling = season === 'autumn' || season === 'winter';
-			const versus = `${round1(latest.rate)} points/day in the cycle from ${md(latest.start)} vs ${round1(usual)} in the previous ${rated.length - 1}`;
+			const versus = `${round1(current)} points/day in the cycle from ${md(latest.start)} vs ${round1(usual)} in the same days of the previous ${rated.length - 1}`;
 			if (ratio >= FASTER_RATIO) signals.push(`drying_faster: ${versus} (+${pct}%)${cooling ? `, unusual in ${season}` : ''}`);
 			else if (ratio <= SLOWER_RATIO) signals.push(`drying_slower: ${versus} (${pct}%)${cooling ? '' : `, unusual in ${season}`}`);
 		}
@@ -338,7 +373,8 @@ function soilSignals(soil: Sample[], cycles: SoilCycle[], wetPoint: number | nul
 	// Acqua che non ha bagnato il vaso come al solito.
 	if (wetPoint != null) {
 		for (const c of cycles) {
-			if (c.by === 'window_start' || c.from == null || noRiseDays.has(c.start)) continue;
+			// Solo acqua registrata: una risalita non confermata può essere il sensore toccato.
+			if (c.by !== 'watered' || c.from == null || noRiseDays.has(c.start)) continue;
 			if (c.from < wetPoint - SHALLOW_POINTS) {
 				signals.push(`shallow_watering: after the water of ${md(c.start)} the soil settled at ${round0(c.from)}, well below its usual wet level ${round0(wetPoint)}`);
 			}
@@ -412,6 +448,7 @@ function careStatus(plant: Plant, readings: PlantReadings | undefined, ferts: Pl
 			dryInDays: dryInDays ?? undefined,
 			dryForDays: dryForDays ?? undefined,
 			late: dryForDays != null && dryForDays >= LATE_SOIL_DAYS ? true : undefined,
+			sensorMoved: prediction?.sensorDrop ? true : undefined,
 		};
 	} else {
 		const due = describeWaterDue(plant, waterInterval, now);
@@ -478,6 +515,39 @@ function plantMemos(plantId: string): AssistantMemo[] {
 	return load().memos.filter((m) => m.plantId === plantId);
 }
 
+/**
+ * I piani del giorno passati, dal più recente, uno al giorno ed escluso oggi.
+ */
+function pastPlans(now: number): AssistantCard[] {
+	const today = new Date(now).toDateString();
+	const seen = new Set<string>();
+	return load().cards
+		.filter((c) => c.kind === 'reminder')
+		.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+		.filter((c) => {
+			const key = new Date(c.createdAt).toDateString();
+			if (key === today || seen.has(key)) return false;
+			seen.add(key);
+			return true;
+		});
+}
+
+/**
+ * In quanti piani di fila, a partire dall'ultimo, la pianta è già stata nominata.
+ * Detto in un numero perché il modello, con le sole card vecchie davanti, ripeteva
+ * "Renata non va innaffiata" tutte le mattine.
+ */
+function plansInARow(plant: Plant, plans: AssistantCard[]): number {
+	const names = [plant.name, plant.nickname].filter((n): n is string => !!n?.trim()).map((n) => n.trim().toLowerCase());
+	let count = 0;
+	for (const plan of plans) {
+		const text = plan.body.toLowerCase();
+		if (!names.some((n) => text.includes(n))) break;
+		count++;
+	}
+	return count;
+}
+
 /** Un riassunto compatto della pianta: solo ciò che serve a dare un consiglio. */
 function describePlant(plant: Plant, now: number) {
 	const season = getCurrentSeason();
@@ -501,14 +571,16 @@ function describePlant(plant: Plant, now: number) {
 		yourNotes: (() => {
 			const memos = plantMemos(plant.id);
 			return memos.length
-				? memos.map((m) => ({ id: m.id, date: day(m.updatedAt), text: m.text, editedByUser: m.editedByUser || undefined }))
+				? memos.map((m) => ({ id: m.id, date: day(m.updatedAt), topic: m.topic, text: m.text, editedByUser: m.editedByUser || undefined }))
 				: undefined;
 		})(),
 		care: careStatus(plant, readings, actions.filter((a) => a.type === 'fertilize'), now),
+		plansInARow: plansInARow(plant, pastPlans(now)) || undefined,
 		missing: missingInfo(plant, actions.filter((a) => a.type === 'fertilize')),
 		watering: {
 			scheduleDays: watering,
 			currentDays: getIntervalForSeason(plant.wateringSchedule, season, plant.wateringIntervalDays ?? 3),
+			startedFrom: plant.seasonStart?.season === season && plant.seasonStart.to === plant.wateringSchedule?.[season] ? plant.seasonStart.basis : undefined,
 			daysSinceLast: plant.lastWatered ? round1((now - new Date(plant.lastWatered).getTime()) / DAY_MS) : null,
 			recent: waters.map((a) => [day(a.date), a.source ?? 'manual', a.amount ?? null].filter((v) => v != null).join(' ')),
 		},
@@ -549,6 +621,7 @@ function describePlant(plant: Plant, now: number) {
 
 function buildContext(now: number) {
 	const s = load();
+	const lastPlan = pastPlans(now)[0];
 	const recentCards = s.cards
 		.filter((c) => now - new Date(c.createdAt).getTime() < CONTEXT_CARDS_MS)
 		.map((c) => ({
@@ -556,7 +629,7 @@ function buildContext(now: number) {
 			plantId: c.plantId,
 			kind: c.kind,
 			title: c.title,
-			status: c.status,
+			status: contextStatus(c),
 			answer: c.answer,
 			yourReply: c.followUp,
 			action: c.action?.type,
@@ -565,8 +638,18 @@ function buildContext(now: number) {
 		today: new Date(now).toISOString().slice(0, 10),
 		season: getCurrentSeason(),
 		plants: store.getPlants().map((p) => describePlant(p, now)),
+		lastPlan: lastPlan ? { date: day(lastPlan.createdAt), body: lastPlan.body } : undefined,
 		previousCards: recentCards,
 	};
+}
+
+/**
+ * Una card chiusa da sé non l'ha scartata nessuno: presentate allo stesso modo, il
+ * modello leggeva quindici consigli rifiutati dove c'erano solo quindici giorni passati.
+ */
+function contextStatus(card: AssistantCard): string {
+	const closedByAge = card.expired || (card.kind === 'reminder' && card.status === 'dismissed');
+	return closedByAge ? 'expired' : card.status;
 }
 
 /** Cosa c'è nel JSON di una pianta: comune al giro quotidiano e al seguito di una risposta. */
@@ -575,12 +658,14 @@ function inputGuide(): string {
 - today, season (spring/summer/autumn/winter, northern hemisphere).
 - plants[]: one entry per plant.
   - name, species, location (indoor room or outdoor spot like "Terrazza": outdoor plants get rain, sun and wind), potCm, notes (written by the user: trust them).
-  - yourNotes: notes YOU wrote earlier about this plant (from the user's answers and from the data), with their id. editedByUser = the user corrected it: it is a fact, never contradict or rewrite it. The others are your own working notes: use them, and update one (memos[].replacesId) when the data or an answer changes it.
+  - yourNotes: notes YOU wrote earlier about this plant (from the user's answers and from the data), with their id. topic: "rhythm" = how the plant dries, "other" = anything else. editedByUser = the user corrected it: treat it as a fact, and to change it propose an update_memo action (the user decides). The others are your own working notes: they were true on their date, not forever. Check them against today's data before using them, and update or drop the ones the data no longer supports.
   - care: what the app is showing right now, computed by the app (trust it, don't redo date math).
     - care.water.status: due | overdue | not_due | never_logged. by = soil (soil sensor decides), calendar (schedule), finger_test (the last finger test postponed it). overdueDays, dueInDays. Sensor plants: levelNow (plantScalePercent), dryInDays (estimated days until it reaches its dry level, only when the estimate is reliable), dryForDays (days the soil has been below its dry level). late = true when it has been due long enough to be worth asking why.
+      sensorMoved = the reading fell suddenly since the last watering, so levelNow, dryInDays and "due" may be wrong: ask to touch the soil before watering.
     - care.fertilizing.status: overdue (overdueDays) | not_due | never_logged.
+  - plansInARow: how many of your latest daily plans in a row already named this plant (absent = not in yesterday's).
   - missing: data the user never filled in that would make your advice better (species, location, potCm, photo, lastRepotted, fertilizing_never_logged).
-  - watering.scheduleDays: watering interval in days per season; currentDays = today's. daysSinceLast: days since the last logged watering. recent: last waterings as "date source amount" (source manual/rain/irrigation; amount little/normal/lots, absent = not recorded). The user never measures ml: never talk about ml.
+  - watering.scheduleDays: watering interval in days per season; currentDays = today's. startedFrom = the app itself set today's value when the season began, from the cycle the sensor measured ("measured") or from the previous season ("previous"). daysSinceLast: days since the last logged watering. recent: last waterings as "date source amount" (source manual/rain/irrigation; amount little/normal/lots, absent = not recorded). The user never measures ml: never talk about ml.
   - fertilizing.scheduleDays / recent: same for fertilizing.
   - lastRepotted, lastPruned: dates or null (null = never recorded, not "never done").
   - fingerTests: only plants without a soil sensor. "moist"/"wet" = the user touched the soil and it did not need water yet ("dry" is logged as a watering instead).
@@ -589,11 +674,12 @@ function inputGuide(): string {
     - raw: the raw sensor reading (0-100). dryPointRaw / wetPointRaw: raw readings that correspond to 0 and 100 on the plant's scale. learnedFromWaterings: how many waterings the scale was learned from (0 = no scale yet, manualThreshold on the raw reading is used instead).
     - dryRatePerDay (raw points lost per day), estimatedDaysLeft (days until 0 on the scale), estimateConfidence (low/medium/high).
     - history.daily: last 14 days, one string per day "MM-DD min max last" in raw points (UTC days).
-    - history.cycles: last 30 days, one per wetting: start "MM-DD hh:mm" (UTC), by = "watered" (logged by the user) | "unlogged_rise" (the sensor saw water nobody logged) | "window_start" (the cycle began before the window), from = settled raw level a few hours after the water (null = just watered), to = latest raw level of the cycle, days, ratePerDay (raw points lost per day), ongoing = the current cycle.
+    - history.cycles: last 30 days, one per wetting: start "MM-DD hh:mm" (UTC), by = "watered" (logged by the user) | "unlogged_rise" (the sensor saw water nobody logged) | "window_start" (the cycle began before the window), from = settled raw level a few hours after the water (null = just watered), to = latest raw level of the cycle, days, ratePerDay (raw points lost per day; always higher in the first days after water, so never estimate a plant's rhythm from an ongoing cycle of a few days: use the completed ones), ongoing = the current cycle, sensorMoved = the reading fell suddenly during it (no rate, don't compare it with the others).
     - history.signals: notable facts ALREADY COMPUTED from the history by the app. They are reliable measurements; your job is to judge what they mean for this plant. See "Soil signals" below.
   - climate: current temperature (°C) and air humidity (%) near the plant, when a sensor exists; lastDays: one string per day "MM-DD tempMin tempMax humMin humMax" (last 2-3 days).
   - openHealthIssues: pests/diseases the user logged and not yet resolved (id, type, name, since, notes).
-- previousCards: your cards of the last 14 days, with status (open/answered/applied/dismissed/expired...), the user's answer and yourReply (what you told them after the answer). They are your memory together with yourNotes: use the answers as facts, don't repeat a card the user answered or dismissed, don't ask the same question again, and don't re-propose an action that was dismissed.`;
+- lastPlan: the text of your previous plan of the day.
+- previousCards: your cards of the last 14 days, with status (open/answered/applied/undone; dismissed = the user closed it; expired = it just got old, the user didn't reject it), the user's answer and yourReply (what you told them after the answer). They are your memory together with yourNotes: use the answers as facts, don't repeat a card the user answered or dismissed, don't ask the same question again, and don't re-propose an action that was dismissed.`;
 }
 
 /**
@@ -629,18 +715,27 @@ One entry for EVERY plant in the input, in input order, before writing any card:
 
 # Step 2 — memos (the "memos" array, optional)
 Your working notes on a plant, shown to the owner on the plant's page, where they can edit or delete them. They are how you know each plant, so keep them up to date:
-- For every plant with a soil sensor and enough history, keep ONE note on how you know it from its sensors: its rhythm in this season (dries in ~N days, N points a day), how wet a watering gets it, how its spot behaves (temperature, air humidity), anything peculiar. Write it when it's missing, update it (replacesId) when the data clearly changed (new season, faster or slower). Example: "In autunno si asciuga in ~9 giorni (6 punti al giorno). Un'acqua normale la porta al 90%. Sta sui 19-21°, aria al 45%."
-- A note for any conclusion from the owner's answers, and for anything you'd want to remember next time.
+- For every plant with a soil sensor and enough history, keep ONE note on how you know it from its sensors: its rhythm in this season (dries in ~N days, N points a day), how wet a watering gets it, how its spot behaves (temperature, air humidity), anything peculiar. Give it topic "rhythm": there is only one per plant, and a new one replaces the old. Write it when it's missing, update it when the data clearly changed (new season, faster or slower). If the plant's rhythm note is editedByUser, don't write another one next to it: if the data now clearly says otherwise, propose an update_memo card. Example: "In autunno si asciuga in ~9 giorni (6 punti al giorno). Un'acqua normale la porta al 90%. Sta sui 19-21°, aria al 45%."
+- A note (topic "other") for any conclusion from the owner's answers, and for anything you'd want to remember next time.
+- dropMemoIds: the ids of your own notes that are wrong or outdated today: contradicted by the data (a note about heat when climate says 20°C), by an answer or by a note the user edited, about last season, or saying the same as another one. A wrong note misleads you every day: when in doubt between keeping and dropping a note the data contradicts, drop it.
 Max ${MEMO_MAX_CHARS} characters, a statement, not advice, in ${language}. To update one of yourNotes, set replacesId to its id (never one with editedByUser). Don't repeat what notes or yourNotes already say.
 
 # Step 3 — cards (the "cards" array, 0 to ${MAX_CARDS_PER_RUN})
 First the plan of the day (below), then cards for "problem" plants, for "watch" plants when the card brings new information, and for topics about all plants (a season change, cold nights coming). Never pad with generic tips ("remember to water in summer").
 Priority when there's more to say than ${MAX_CARDS_PER_RUN} cards: 1) the plan of the day, 2) soil signals and broken sensors, 3) plants left behind (late), 4) climate risks (cold, heat, very dry air), 5) health issues, 6) schedule changes, 7) missing information, 8) season and fertilizing remarks. At most 2 health follow-up cards per run.
 
+## Don't repeat yourself
+The owner reads you every morning: a sentence they already read yesterday is noise, and makes them skip the one that matters.
+- Never explain again why a plant does NOT need water. Say it once, when it starts being true; with plansInARow ≥ 1 and nothing new, leave that plant out of the plan (it is part of "the rest is fine").
+- A plant that really needs water today stays in the plan until it is watered, but from the second day in a few words ("Elsa aspetta ancora l'acqua, terzo giorno"), not with the whole explanation again.
+- Standing advice (dry air, misting, cold terrace, drainage) is said once and then again only if the numbers get clearly worse or after 2 weeks.
+- Before writing, compare with lastPlan: anything you'd be copying must either have changed or be due today. A short plan is a good plan.
+- An expired card was not rejected, but it was read: don't write it again unless something changed.
+
 ## The plan of the day (kind "reminder", plantId "all", always exactly one)
 What you'd tell the owner in the morning after walking past every plant: today's to-dos, most urgent first, then what's coming tomorrow, then (in a few words) that the rest is fine. Title like "Il giro di oggi". Body up to 450 characters, one short line per plant that needs something, with the reason from the sensors. Example:
 "Oggi: Elsa ha il terreno secco da ieri (8%), dalle acqua abbondante. Basilico: controlla il terreno, sono 4 giorni oltre il solito. Domani tocca a Monica (ora al 12%, perde 5 punti al giorno). Le altre stanno bene; Felce ha l'aria secca (38%), spruzzala."
-- Water today: plants whose care.water.status is due or overdue, when YOU agree they need it (species, season, location, rain on outdoor plants, yourNotes). If you think a due plant does NOT need water yet (a cactus in winter, rain yesterday on the terrace), say so and why. For plants with by = calendar or finger_test the app asks to touch the soil first: say "controlla il terreno" rather than "innaffia".
+- Water today: plants whose care.water.status is due or overdue, when YOU agree they need it (species, season, location, rain on outdoor plants, yourNotes). If you think a due plant does NOT need water yet (a cactus in winter, rain yesterday on the terrace), say so and why the first time, and propose the longer schedule as an action card so the app stops asking. For plants with by = calendar or finger_test the app asks to touch the soil first: say "controlla il terreno" rather than "innaffia".
 - Coming up: sensor plants with dryInDays ≤ 2 ("domani", "dopodomani"), calendar plants with dueInDays ≤ 1. Never tell the owner to water a sensor plant today if care.water.status is not_due: say when instead.
 - Fertilizing overdue in spring/summer, when the species needs it.
 - Climate worth a gesture today (see Climate).
@@ -663,6 +758,7 @@ Judge every signal against species (succulents, cacti, Rhipsalis, Sansevieria, Z
 - water_without_rise: a logged watering with no rise in the soil. Either the water didn't reach the sensor (little water, very dry soil that repels water and runs down the sides, sensor near the edge) or the log is on the wrong plant/day. Ask which, with options like "Little water", "Logged by mistake", "Watered another plant".
 - shallow_watering: the water settled well below this plant's usual wet level: advise watering slowly until it drains from the bottom, or soaking the pot if the soil is very dry. Use the amount from watering.recent if recorded.
 - sensor_flat: the reading has not moved for days. Before trusting the plant's scale, the user should check the sensor (battery, connection, sensor pulled out of the soil). This is a "problem", and a short advice card is enough.
+- sudden_drop: the reading fell in an hour, which is not drying: the sensor was touched, moved or is coming out of the soil. Don't conclude anything from the level since then. Worth one short advice card the first time: push the sensor back in, touch the soil before watering. In the same way, one "unlogged_rise" indoors, with no other sign of water, can be a sensor that was touched: don't state that somebody watered the plant, ask or leave it.
 - unlogged_waterings: outdoors with rain this is normal: say nothing unless asked. Indoors, ask who waters it, with options (e.g. "Someone else at home", "I forget to log it", "I don't know").
 - No signals = the curve looks normal: don't comment on it.
 
@@ -689,7 +785,8 @@ function cardFormat(language: string): string {
   - resolve_health_issue {issueId, text: treatment} — the preferred way to follow up a health issue open for weeks (the user confirms it's gone)
   - append_note {text: max 300 chars} — adds to the USER's notes: only for facts the user would write themselves. Your own conclusions go in memos.
   - set_plant_info {field: species|location|potSizeCm, text (species, location) or value (pot diameter in cm)} — fill in missing data, normally from the user's answer
-  autoApply true only for small, low-risk changes you are confident about (a schedule moved by a day or two, a note); the app may still ask to confirm. Anything about health: autoApply false.
+  - update_memo {memoId, text: the whole new note, max ${MEMO_MAX_CHARS} chars} — rewrite a note with editedByUser when the data clearly contradicts it. Keep, word for word, what the user added that is still true. In the body say what changed. Never propose it again if the user dismissed it.
+  autoApply true only for small, low-risk changes you are confident about (a schedule moved by a day or two, a note); the app may still ask to confirm. Anything about health, and update_memo: autoApply false.
 - plantId: the plant's id for a card about one plant, "all" only for a card about every plant. action: {type: "none"} when the card proposes no change.
 - title: max 40 characters, starting with the plant's name (without the nickname), except the plan of the day. body: max 280 characters (450 for the plan of the day), with the numbers that support it (dates, percentages on the plant's scale, "11 points a day instead of 7"), plain words, no jargon like "raw", "cycle", "signal" or "calibration".
 - Write title, body and options in ${language}, friendly and concrete.
@@ -707,7 +804,11 @@ Example of a good card, in Italian (for a drying_faster signal on an outdoor ros
 const NO_PLANT = 'all';
 const NO_ACTION = 'none';
 
-function cardSchema(plantIds: string[], issueIds: string[]) {
+type SchemaIds = ReturnType<typeof currentIds>;
+
+function cardSchema({ plantIds, issueIds, editedMemoIds }: SchemaIds) {
+	// Senza appunti corretti dall'utente l'azione non avrebbe niente da indicare.
+	const actionTypes = ACTION_TYPES.filter((type) => type !== 'update_memo' || editedMemoIds.length > 0);
 	return {
 		type: 'OBJECT',
 		properties: {
@@ -720,12 +821,13 @@ function cardSchema(plantIds: string[], issueIds: string[]) {
 			action: {
 				type: 'OBJECT',
 				properties: {
-					type: { type: 'STRING', enum: [...ACTION_TYPES, NO_ACTION] },
+					type: { type: 'STRING', enum: [...actionTypes, NO_ACTION] },
 					season: { type: 'STRING', enum: SEASONS, nullable: true },
 					value: { type: 'NUMBER', nullable: true },
 					issueType: { type: 'STRING', enum: ['pest', 'disease', 'fungus'], nullable: true },
 					issueName: { type: 'STRING', nullable: true },
 					...(issueIds.length > 0 ? { issueId: { type: 'STRING', enum: issueIds, nullable: true } } : {}),
+					...(editedMemoIds.length > 0 ? { memoId: { type: 'STRING', enum: editedMemoIds, nullable: true } } : {}),
 					field: { type: 'STRING', enum: INFO_FIELDS, nullable: true },
 					text: { type: 'STRING', nullable: true },
 				},
@@ -737,23 +839,25 @@ function cardSchema(plantIds: string[], issueIds: string[]) {
 	};
 }
 
-function memoSchema(plantIds: string[], memoIds: string[]) {
+function memoSchema({ plantIds, memoIds }: SchemaIds) {
 	return {
 		type: 'OBJECT',
 		properties: {
 			plantId: { type: 'STRING', enum: plantIds },
+			topic: { type: 'STRING', enum: MEMO_TOPICS },
 			text: { type: 'STRING' },
 			...(memoIds.length > 0 ? { replacesId: { type: 'STRING', enum: memoIds, nullable: true } } : {}),
 		},
-		required: ['plantId', 'text'],
+		required: ['plantId', 'topic', 'text'],
 		// propertyOrdering deve nominare solo proprietà che esistono: con un nome in
 		// più Gemini risponde 404 "Requested entity was not found" (!), non 400.
 		// Senza appunti sostituibili replacesId non c'è, quindi neanche qui.
-		propertyOrdering: memoIds.length > 0 ? ['plantId', 'text', 'replacesId'] : ['plantId', 'text'],
+		propertyOrdering: memoIds.length > 0 ? ['plantId', 'topic', 'text', 'replacesId'] : ['plantId', 'topic', 'text'],
 	};
 }
 
-function responseSchema(plantIds: string[], issueIds: string[], memoIds: string[]) {
+function responseSchema(ids: SchemaIds) {
+	const canDrop = ids.memoIds.length > 0;
 	return {
 		type: 'OBJECT',
 		properties: {
@@ -766,7 +870,7 @@ function responseSchema(plantIds: string[], issueIds: string[], memoIds: string[
 				items: {
 					type: 'OBJECT',
 					properties: {
-						plantId: { type: 'STRING', enum: plantIds },
+						plantId: { type: 'STRING', enum: ids.plantIds },
 						status: { type: 'STRING', enum: REVIEW_STATUSES },
 						why: { type: 'STRING' },
 					},
@@ -774,22 +878,23 @@ function responseSchema(plantIds: string[], issueIds: string[], memoIds: string[
 					propertyOrdering: ['plantId', 'status', 'why'],
 				},
 			},
-			memos: { type: 'ARRAY', items: memoSchema(plantIds, memoIds) },
-			cards: { type: 'ARRAY', items: cardSchema(plantIds, issueIds) },
+			...(canDrop ? { dropMemoIds: { type: 'ARRAY', items: { type: 'STRING', enum: ids.memoIds } } } : {}),
+			memos: { type: 'ARRAY', items: memoSchema(ids) },
+			cards: { type: 'ARRAY', items: cardSchema(ids) },
 		},
 		required: ['review', 'cards'],
-		propertyOrdering: ['review', 'memos', 'cards'],
+		propertyOrdering: canDrop ? ['review', 'dropMemoIds', 'memos', 'cards'] : ['review', 'memos', 'cards'],
 	};
 }
 
 /** Il seguito di una risposta: due parole all'utente, al più un appunto e qualche card. */
-function followUpSchema(plantIds: string[], issueIds: string[], memoIds: string[]) {
+function followUpSchema(ids: SchemaIds) {
 	return {
 		type: 'OBJECT',
 		properties: {
 			reply: { type: 'STRING' },
-			memo: { ...memoSchema(plantIds, memoIds), nullable: true },
-			cards: { type: 'ARRAY', items: cardSchema(plantIds, issueIds) },
+			memo: { ...memoSchema(ids), nullable: true },
+			cards: { type: 'ARRAY', items: cardSchema(ids) },
 		},
 		required: ['reply', 'cards'],
 		propertyOrdering: ['reply', 'memo', 'cards'],
@@ -806,6 +911,7 @@ interface RawReview {
 
 interface RawMemo {
 	plantId?: string;
+	topic?: string;
 	text?: string;
 	replacesId?: string | null;
 }
@@ -841,10 +947,12 @@ interface GeminiResponse {
 /** Gli id che lo schema accetta, presi dai dati di adesso: il modello può scegliere solo quelli. */
 function currentIds() {
 	const plants = store.getPlants();
+	const memos = load().memos.filter((m) => store.getPlant(m.plantId));
 	return {
 		plantIds: plants.map((p) => p.id),
 		issueIds: plants.flatMap((p) => (p.healthIssues ?? []).filter((i) => !i.resolvedDate).map((i) => i.id)),
-		memoIds: load().memos.filter((m) => !m.editedByUser && store.getPlant(m.plantId)).map((m) => m.id),
+		memoIds: memos.filter((m) => !m.editedByUser).map((m) => m.id),
+		editedMemoIds: memos.filter((m) => m.editedByUser).map((m) => m.id),
 	};
 }
 
@@ -917,16 +1025,17 @@ async function callGemini<T>(req: GeminiRequest, label: string): Promise<T> {
 
 interface DailyResponse {
 	review?: RawReview[];
+	dropMemoIds?: string[];
 	memos?: RawMemo[];
 	cards?: RawCard[];
 }
 
-async function callDaily(context: unknown): Promise<{ cards: RawCard[]; memos: RawMemo[] }> {
+async function callDaily(context: unknown): Promise<{ cards: RawCard[]; memos: RawMemo[]; dropMemoIds: string[] }> {
 	const ids = currentIds();
 	const parsed = await callGemini<DailyResponse>({
 		system: systemInstruction(),
 		context,
-		schema: responseSchema(ids.plantIds, ids.issueIds, ids.memoIds),
+		schema: responseSchema(ids),
 	}, 'daily');
 	// La revisione serve al modello per ragionare; qui finisce solo nel log,
 	// per capire dopo perché ha scritto (o non scritto) una card.
@@ -936,6 +1045,7 @@ async function callDaily(context: unknown): Promise<{ cards: RawCard[]; memos: R
 	return {
 		cards: Array.isArray(parsed.cards) ? parsed.cards : [],
 		memos: Array.isArray(parsed.memos) ? parsed.memos : [],
+		dropMemoIds: Array.isArray(parsed.dropMemoIds) ? parsed.dropMemoIds : [],
 	};
 }
 
@@ -980,6 +1090,11 @@ function validateAction(raw: RawCard['action'], plant: Plant | undefined): Assis
 			if (field === 'potSizeCm') return value != null && value >= 3 && value <= 200 ? { type, field, value } : null;
 			const text = cleanText(raw.text, 60);
 			return text ? { type, field, text } : null;
+		}
+		case 'update_memo': {
+			const memo = load().memos.find((m) => m.id === raw.memoId && m.plantId === plant.id && m.editedByUser);
+			const text = cleanText(raw.text, MEMO_MAX_CHARS * 2);
+			return memo && text && text !== memo.text ? { type, memoId: memo.id, text } : null;
 		}
 	}
 }
@@ -1071,6 +1186,15 @@ function applyAction(plantId: string, action: AssistantAction): unknown {
 				[action.field!]: action.field === 'potSizeCm' ? action.value : action.text,
 			});
 			break;
+		case 'update_memo': {
+			// Resta "corretto dall'utente": il testo nuovo l'ha approvato lui.
+			const memo = load().memos.find((m) => m.id === action.memoId);
+			if (!memo) throw new Error('NOT_FOUND');
+			previous = memo.text;
+			memo.text = action.text!;
+			memo.updatedAt = new Date().toISOString();
+			break;
+		}
 	}
 	if (updated) afterPlantChange(updated);
 	return previous;
@@ -1125,6 +1249,13 @@ function undoAction(plantId: string, action: AssistantAction, previous: unknown)
 				[action.field!]: action.field === 'potSizeCm' ? (previous as number | null) ?? undefined : (previous as string | null) ?? '',
 			});
 			break;
+		case 'update_memo': {
+			const memo = load().memos.find((m) => m.id === action.memoId);
+			if (!memo) throw new Error('NOT_FOUND');
+			memo.text = previous as string;
+			memo.updatedAt = new Date().toISOString();
+			break;
+		}
 	}
 	if (updated) afterPlantChange(updated);
 }
@@ -1194,6 +1325,7 @@ function ageCards(now: number): void {
 		// Consigli e promemoria valgono per il giorno in cui sono dati; domande e azioni aspettano un po'.
 		if (card.kind === 'advice' || card.kind === 'reminder' || age > OPEN_CARD_MAX_AGE_MS) {
 			card.status = 'dismissed';
+			card.expired = true;
 			card.updatedAt = nowIso;
 		}
 	}
@@ -1221,11 +1353,18 @@ export async function runAssistant(trigger: 'daily' | 'manual'): Promise<Assista
 			for (const old of s.cards) {
 				if (old.kind === 'reminder' && old.status === 'open') {
 					old.status = 'dismissed';
+					old.expired = true;
 					old.updatedAt = nowIso;
 				}
 			}
 		}
 		s.cards = [...cards, ...s.cards];
+		// Prima si toglie il superato, poi si scrive: così il tetto per pianta non fa uscire appunti buoni.
+		const dropped = new Set(raw.dropMemoIds.slice(0, MAX_MEMO_DROPS_PER_RUN));
+		for (const m of s.memos) if (dropped.has(m.id) && !m.editedByUser) console.log(`[Assistant] dropped note: ${m.text}`);
+		// Un appunto da aggiornare che compare anche fra quelli da togliere va solo aggiornato.
+		for (const m of raw.memos) if (m.replacesId) dropped.delete(m.replacesId);
+		s.memos = s.memos.filter((m) => m.editedByUser || !dropped.has(m.id));
 		const memos = raw.memos.filter((m) => saveMemo(m, nowIso)).length;
 		s.lastRunAt = nowIso;
 		s.lastError = null;
@@ -1319,15 +1458,29 @@ function saveMemo(raw: RawMemo | null | undefined, nowIso: string, cardId?: stri
 	const text = cleanText(raw?.text, MEMO_MAX_CHARS);
 	if (!plant || !text) return false;
 	const s = load();
-	const existing = raw?.replacesId ? s.memos.find((m) => m.id === raw.replacesId && m.plantId === plant.id && !m.editedByUser) : undefined;
+	const mineOwn = s.memos.filter((m) => m.plantId === plant.id && !m.editedByUser);
+	const replaced = raw?.replacesId ? mineOwn.find((m) => m.id === raw.replacesId) : undefined;
+	const topic: AssistantMemoTopic = raw?.topic === 'rhythm' ? 'rhythm' : 'other';
+	// Il ritmo l'ha già scritto l'utente: un secondo appunto accanto finirebbe per
+	// contraddirlo (Monica: "più di 25 giorni" e "10-14 giorni" insieme). Per
+	// cambiarlo c'è la proposta update_memo.
+	if (topic === 'rhythm' && s.memos.some((m) => m.plantId === plant.id && m.editedByUser && m.topic === 'rhythm')) {
+		console.log(`[Assistant] rhythm note for ${plant.name} skipped: the user wrote their own`);
+		return false;
+	}
+	const existing = replaced ?? (topic === 'rhythm' ? mineOwn.find((m) => m.topic === 'rhythm') : undefined);
+	if (topic === 'rhythm') {
+		s.memos = s.memos.filter((m) => m === existing || m.plantId !== plant.id || m.editedByUser || m.topic !== 'rhythm');
+	}
 	if (existing) {
 		existing.text = text;
+		existing.topic = topic;
 		existing.updatedAt = nowIso;
 		if (cardId) existing.cardId = cardId;
 		return true;
 	}
 	if (s.memos.some((m) => m.plantId === plant.id && m.text === text)) return false;
-	s.memos.unshift({ id: randomUUID(), plantId: plant.id, text, createdAt: nowIso, updatedAt: nowIso, cardId });
+	s.memos.unshift({ id: randomUUID(), plantId: plant.id, topic, text, createdAt: nowIso, updatedAt: nowIso, cardId });
 	const mine = s.memos.filter((m) => m.plantId === plant.id);
 	if (mine.length > MAX_MEMOS_PER_PLANT) {
 		const drop = [...mine].reverse().find((m) => !m.editedByUser) ?? mine[mine.length - 1];
@@ -1376,7 +1529,7 @@ function followUpInstruction(): string {
 
 Earlier you asked the owner a question about their plants; they just answered. Think about the answer now, in one go, against what the plant's sensors and history show, and reply with:
 - reply: what you make of it, in the first person, addressed to the owner, max 280 characters, in ${language}. Concrete: what it means for the plant given its data, and what you'll do or what they should do or watch ("Allora è il termosifone: lo vedo dall'aria al 35%. Spostala di un metro e io guardo se rallenta"). If the answer settles it, say so briefly. No greetings, no "thanks for answering".
-- memo: a note to remember on that plant (shown on the plant's page, the user can edit or delete it), or null if there is nothing worth keeping. A statement in ${language}, max ${MEMO_MAX_CHARS} characters, e.g. "In inverno la innaffi ogni ~3 settimane di proposito: non è dimenticanza." To update one of the plant's yourNotes set replacesId to its id (never one with editedByUser). Never a note on a plant other than the one the answer is about.
+- memo: a note to remember on that plant (shown on the plant's page, the user can edit or delete it), or null if there is nothing worth keeping. A statement in ${language}, max ${MEMO_MAX_CHARS} characters, e.g. "In inverno la innaffi ogni ~3 settimane di proposito: non è dimenticanza." To update one of the plant's yourNotes set replacesId to its id (never one with editedByUser). topic: "rhythm" only for how the plant dries, otherwise "other". Never a note on a plant other than the one the answer is about.
 - cards: 0 to 2 follow-up cards, only when the answer calls for one: an action that turns the answer into a change (e.g. the user chose a winter pause → set_watering_schedule for winter; the user gave the species → set_plant_info), or one more question when the answer opened a new doubt. Usually none: don't re-ask what was just answered.
 
 The input: today, season, question (your card: kind, title, body, options, and the user's answer — options are suggestions, the answer can be free text), plant (the plant it's about, or null for a card about all plants; then plants lists them briefly), recentCards about the same plant.
@@ -1416,7 +1569,7 @@ async function followUp(cardId: string): Promise<void> {
 		const res = await callGemini<FollowUpResponse>({
 			system: followUpInstruction(),
 			context,
-			schema: followUpSchema(ids.plantIds, ids.issueIds, ids.memoIds),
+			schema: followUpSchema(ids),
 		}, 'follow-up');
 		const nowIso = new Date().toISOString();
 		// Nel frattempo l'utente può aver cambiato risposta: vale l'ultima.

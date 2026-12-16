@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.18.1
+
+**Much less written to the Home Assistant database.** The estimated date moved by a few seconds at every reading, and Home Assistant stored a new row, with a full copy of the attributes, for every entity of the plant. On a real installation with 11 plants that was about 150,000 rows and 180 MB a day. Dates and estimates are now published only when they really change: replaying a real day, over 99% fewer rows.
+
+- The estimated date is rounded to the hour and moves by at least an hour (up to a day when it's weeks away). `days_left` goes by half days, by tenths in the last two days
+- The fertilizing, repotting and pruning sensors no longer carry the watering estimate (`prediction`, `soil_*`) in their attributes. The watering and soil (AI) sensors still do: **if an automation reads the estimate from one of the other three, point it to the watering sensor**
+- The estimate was being recalculated at every reading instead of every few minutes: less work for the Raspberry Pi
+- Deleting a plant now removes its soil (AI) entity too
+
+**Sudden drops of the soil sensor are recognised.** A reading that falls 4 points or more within an hour isn't drying: the sensor was touched, moved or pulled out. Those readings no longer teach the plant's dry level nor count as drying speed. If the plant then asks for water, its card says when the reading fell and suggests touching the soil first.
+
+**Each season starts from the plant's real rhythm.** When a season begins and its watering interval is still the default one (7 days in winter), it's replaced once with the cycle measured by the sensor or, without a sensor, with the previous season's interval (shortened towards spring and summer). The edit form shows where the number comes from. Intervals you chose are never touched. The current season is checked right after the update.
+
+**The assistant repeats itself less and corrects its notes.**
+
+- It knows which plants it already named in the last days, and stops explaining every morning why a plant doesn't need water
+- It removes its own notes when the data no longer supports them, and keeps a single note per plant on how it dries. A note you corrected is still yours: to change it, it has to ask you
+- It no longer mistakes the first days after watering, always the fastest, for a plant that's drying faster, nor a touched sensor for a watering
 ## 1.18.0
 
 **New layout on phones.** The page was almost 12 screens long with 14 plants; now each thing has its place and everything is still there. It applies to the installed app and to Home Assistant opened on a phone. On a computer nothing changes.

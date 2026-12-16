@@ -50,7 +50,8 @@ Base project topics:
   - `metaplants/plant/<slug>/repotting_last` (ISO 8601 timestamp)
   - `metaplants/plant/<slug>/pruning_last` (ISO 8601 timestamp)
 - JSON attributes:
-  - `metaplants/plant/<slug>/attributes`
+  - `metaplants/plant/<slug>/attributes` (plant data and watering estimate: watering and soil AI sensors)
+  - `metaplants/plant/<slug>/care_attributes` (plant data only: fertilizing, repotting and pruning sensors)
   - `metaplants/plant/<slug>/health_attributes`
 - Commands from Home Assistant to MetaPlants:
   - `metaplants/<slug>/water/set`
@@ -394,8 +395,19 @@ The estimate is also published on MQTT inside the plant attributes, under
 `prediction` (`next_watering`, `days_left`, `confidence`, `dry_rate_per_day`,
 `full_cycle_days`,
 `soil_dry_point`, `soil_wet_point`, `soil_humidity_calibrated`,
-`soil_calibrated_from`, `soil_calibrated_at`), so automations can use it
-directly.
+`soil_calibrated_from`, `soil_calibrated_at`, `sensor_drop_at`), so automations
+can use it directly. Read it from the watering sensor. Home Assistant stores every
+change, so these values move in steps: the date by at least an hour (up to a day
+when it's weeks away), `days_left` by half days, then tenths in the last two days.
+
+### When the sensor moves
+
+Soil doesn't lose 4 points or more in an hour: when a reading does, the sensor was
+touched, moved or pulled out. From then until the next watering its numbers aren't
+comparable with the ones before, so they don't teach the dry point and don't count
+as drying speed. If the plant asks for water meanwhile, the card says when the
+reading fell: touch the soil before watering. The first 24 hours after a watering
+are left out, since freshly watered soil does settle that fast.
 
 ### What this means on MQTT
 
@@ -437,6 +449,15 @@ season from that history: it measures the gaps between consecutive waterings
 (or feedings), groups them by season, and averages. A 💡 button next to each
 field shows the suggestion — tap to apply it, or ignore it. You need at least
 two logged actions before anything shows up.
+
+### When a season begins
+
+An interval nobody ever set stays at its default (7 days in winter), which can be
+far from what the plant needs. Once per season, if the interval is still the
+default, MetaPlants replaces it with the cycle measured by the soil sensor or,
+without one, with the previous season's interval (60% of it going into spring and
+summer, when plants drink more). The edit form shows where the number came from.
+An interval you chose is never touched, and one you change back stays as you left it.
 
 ### Finger test (plants without a soil sensor)
 
@@ -516,7 +537,8 @@ the top of the page:
 - ❓ **questions** with tap-to-answer options. Answers go into the next day's check,
   which is how the assistant learns about your home without a conversation;
 - 🛠️ **actions** from a fixed catalog: change a seasonal watering or fertilizing
-  interval, set the manual soil threshold, log or resolve a health issue, add a note.
+  interval, set the manual soil threshold, log or resolve a health issue, add a note,
+  rewrite one of its notes that you had corrected.
   The assistant can't log waterings or fertilizing — only you know what you did.
 
 Small, reversible changes (a note, an interval nudged by up to 30%) are applied

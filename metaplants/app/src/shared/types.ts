@@ -168,6 +168,11 @@ export interface WateringPrediction {
 	confidence: PredictionConfidence;
 	// 'sensor' = curva di asciugatura, 'history' = solo ritmo storico, 'blend' = entrambi.
 	source: 'sensor' | 'history' | 'blend';
+	/**
+	 * La lettura è crollata di colpo dopo l'ultima acqua (sensore urtato o sfilato,
+	 * vedi `findDrops`): fino alla prossima acqua la % va presa con le pinze.
+	 */
+	sensorDrop?: { at: string; from: number; to: number };
 }
 export interface PlantReadings {
 	temperature: number | null;
@@ -209,6 +214,21 @@ export interface HaEntityList {
 	entities: HaEntityOption[];
 }
 
+/**
+ * Con che intervallo è partita la stagione (vedi server/seasonStart.ts). `from`,
+ * `to` e `basis` ci sono solo se il valore di fabbrica è stato sostituito.
+ */
+export interface SeasonStart {
+	/** Anno d'inizio e stagione, es. "2026-winter": il controllo si fa una volta per stagione. */
+	key: string;
+	season: Season;
+	at: string;
+	from?: number;
+	to?: number;
+	/** measured = ciclo misurato dal sensore, previous = dalla stagione precedente. */
+	basis?: 'measured' | 'previous';
+}
+
 export interface Plant {
 	id: string;
 	name: string;
@@ -236,6 +256,7 @@ export interface Plant {
 	potSizeCm?: number;
 	wateringSchedule?: SeasonalSchedule;
 	fertilizingSchedule?: SeasonalSchedule;
+	seasonStart?: SeasonStart;
 	healthIssues?: HealthIssue[];
 	productHistory?: ProductUsage[];
 	notes?: string;
@@ -333,7 +354,8 @@ export type AssistantActionType =
 	| 'add_health_issue'
 	| 'resolve_health_issue'
 	| 'append_note'
-	| 'set_plant_info';
+	| 'set_plant_info'
+	| 'update_memo';
 
 /** set_plant_info: i dati della scheda che l'assistente può proporre di compilare. */
 export type AssistantInfoField = 'species' | 'location' | 'potSizeCm';
@@ -349,7 +371,9 @@ export interface AssistantAction {
 	issueName?: string;
 	/** resolve_health_issue */
 	issueId?: string;
-	/** append_note, add_health_issue, resolve_health_issue (trattamento), set_plant_info (specie, posizione). */
+	/** update_memo: un appunto corretto dall'utente, che si riscrive solo col suo consenso. */
+	memoId?: string;
+	/** append_note, add_health_issue, resolve_health_issue (trattamento), set_plant_info (specie, posizione), update_memo. */
 	text?: string;
 	/** set_plant_info: quale dato; il valore è in `text` (specie, posizione) o `value` (vaso in cm). */
 	field?: AssistantInfoField;
@@ -379,6 +403,8 @@ export interface AssistantCard {
 	/** Valore prima del cambio, per annullare. */
 	previous?: unknown;
 	status: AssistantCardStatus;
+	/** Chiusa da sé perché superata, non ignorata dall'utente: per l'assistente è un'altra cosa. */
+	expired?: boolean;
 	updatedAt: string;
 }
 
@@ -394,11 +420,15 @@ export interface AssistantMemo {
 	text: string;
 	createdAt: string;
 	updatedAt: string;
+	/** rhythm = come si asciuga la pianta: ce n'è uno solo, e il nuovo prende il posto del vecchio. */
+	topic?: AssistantMemoTopic;
 	/** La card da cui è nato, se c'è. */
 	cardId?: string;
 	/** Modificato dall'utente: l'assistente non lo riscrive più. */
 	editedByUser?: boolean;
 }
+
+export type AssistantMemoTopic = 'rhythm' | 'other';
 
 export interface AssistantState {
 	/** false = nessuna chiave Gemini configurata. */

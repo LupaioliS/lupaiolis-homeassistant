@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { HaEntityList, HaEntityOption, Plant, PlantSensors, SeasonalSchedule } from '../../shared/types';
+import { DEFAULT_WATERING_SCHEDULE } from '../../shared/schedule';
 import { t } from '../i18n';
 import { api } from '../api';
 import { computeSeasonalSuggestions, getCurrentSeason } from '../season';
@@ -12,7 +13,7 @@ interface PlantFormProps {
 	onDelete?: () => void;
 }
 
-const defaultSchedule: SeasonalSchedule = { spring: 3, summer: 2, autumn: 5, winter: 7 };
+const defaultSchedule = DEFAULT_WATERING_SCHEDULE;
 
 // Valore sentinella dell'opzione "scrivi a mano": non può collidere con un entity_id.
 const MANUAL_OPTION = '__manual__';
@@ -279,6 +280,14 @@ export function PlantForm({ plant, onSubmit, onClose, onDelete }: PlantFormProps
 								</div>
 							))}
 						</div>
+						{plant?.seasonStart?.to != null && plant.seasonStart.to === wateringSchedule[plant.seasonStart.season] && (
+							<p className="form-hint">
+								{t(`schedule.seasonStart_${plant.seasonStart.basis}`)
+									.replace('{season}', t(`seasons.${plant.seasonStart.season}`))
+									.replace('{to}', String(plant.seasonStart.to))
+									.replace('{from}', String(plant.seasonStart.from))}
+							</p>
+						)}
 					</fieldset>
 
 					<fieldset className="form-fieldset">

@@ -49,6 +49,8 @@ function describeAction(action: AssistantAction, plant: Plant | undefined): stri
 			return t('assistant.action.resolve_health_issue');
 		case 'append_note':
 			return t('assistant.action.append_note').replace('{text}', action.text ?? '');
+		case 'update_memo':
+			return t('assistant.action.update_memo').replace('{text}', action.text ?? '');
 		case 'set_plant_info': {
 			const field = action.field ?? 'species';
 			const current = plant?.[field];

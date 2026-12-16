@@ -99,6 +99,62 @@ function riseHolds(samples: SensorSample[], index: number, level: number): boole
 	return false; // non ancora confermabile
 }
 
+// Un vaso perde al massimo mezzo punto l'ora (Rosmarino in estate: 11 al giorno).
+// Quattro punti o più in un'ora non sono asciugatura: il sensore si è mosso.
+const DROP_WINDOW_MS = 62 * 60 * 1000;
+const DROP_DELTA = 4;
+// Appena bagnato (o appena piantato il sensore) il terreno scende in fretta da sé:
+// Monica 77 → 70 mezz'ora dopo l'acqua. Qui un calo veloce è normale.
+const DROP_SETTLE_MS = 24 * 60 * 60 * 1000;
+// Cali più vicini di così sono lo stesso evento.
+const DROP_MERGE_MS = 6 * 60 * 60 * 1000;
+
+export interface SoilDrop {
+	/** Primo campione al livello nuovo. */
+	t: number;
+	from: number;
+	to: number;
+}
+
+/**
+ * I momenti in cui la lettura è crollata senza che il terreno possa essersi
+ * asciugato così in fretta: sensore urtato, sfilato, spostato nel vaso.
+ *
+ * Da lì in poi i numeri stanno su un altro livello, quindi non si possono
+ * confrontare con quelli di prima fino alla prossima acqua. Dai dati reali:
+ * Katrina 13 → 0.3 dieci minuti prima di essere innaffiata, e lo 0.3 era
+ * diventato il suo "secco"; Romina 45 → 36 mentre si bagnavano le vicine, e per
+ * quattro giorni è risultata a 0%.
+ *
+ * Come per le risalite conta solo un calo che dura, salvo quando a riportare su
+ * la lettura è una risalita (l'acqua data subito dopo aver toccato il sensore).
+ */
+export function findDrops(samples: SensorSample[], rises: number[]): SoilDrop[] {
+	const drops: SoilDrop[] = [];
+	let nextRise = 0; // prima risalita dopo il campione corrente
+	let settledFrom = samples.length > 0 ? samples[0].t + DROP_SETTLE_MS : 0;
+	for (let i = 1; i < samples.length; i++) {
+		// Sensore tornato dopo un'assenza: può essere stato tolto e rimesso.
+		if (samples[i].t - samples[i - 1].t > RISE_CONFIRM_MAX_MS) settledFrom = samples[i].t + DROP_SETTLE_MS;
+		while (nextRise < rises.length && rises[nextRise] <= i) {
+			settledFrom = samples[rises[nextRise]].t + DROP_SETTLE_MS;
+			nextRise++;
+		}
+		if (samples[i].t < settledFrom) continue;
+		if (drops.length > 0 && samples[i].t - drops[drops.length - 1].t < DROP_MERGE_MS) continue;
+
+		let from = -Infinity;
+		for (let j = i - 1; j >= 0 && samples[i].t - samples[j].t <= DROP_WINDOW_MS; j--) from = Math.max(from, samples[j].v);
+		if (from - samples[i].v < DROP_DELTA) continue;
+
+		const riseSoon = nextRise < rises.length && samples[rises[nextRise]].t - samples[i].t <= RISE_CONFIRM_MS;
+		const later = samples.find((s, k) => k > i && s.t >= samples[i].t + RISE_CONFIRM_MS);
+		if (!riseSoon && (!later || later.v > from - DROP_DELTA / 2)) continue;
+		drops.push({ t: samples[i].t, from, to: samples[i].v });
+	}
+	return drops;
+}
+
 export type SoilSignalSource = 'ai' | 'raw' | 'none';
 
 export interface SoilSignal {

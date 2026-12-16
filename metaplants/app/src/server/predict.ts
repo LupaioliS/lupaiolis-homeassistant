@@ -1,7 +1,7 @@
 import type { Plant, PlantAction, WaterSource, WaterAmount, CalibrationObservation, SoilCalibration, WateringPrediction, PredictionConfidence } from '../shared/types';
 import { DAY_MS, HOUR_MS, getSeasonForDate, getCurrentSeason } from '../shared/schedule';
 import { getSamples, getArchivedObservations, setArchivedObservations, type Sample, type ArchivedObservation } from './history';
-import { findRises, samplePeak, sampleTrough } from '../shared/soil';
+import { findDrops, findRises, samplePeak, sampleTrough, type SoilDrop } from '../shared/soil';
 
 /**
  * Stima "fatta in casa" di quando la pianta andrà innaffiata.
@@ -228,6 +228,27 @@ function settledLevel(soil: Sample[], riseAt: number): number | null {
 	return median(window.map((s) => s.v));
 }
 
+/** Acqua e crolli visti in tutto lo storico: si calcolano una volta e valgono per ogni ciclo. */
+interface SoilEvents {
+	rises: number[];
+	drops: SoilDrop[];
+}
+
+function soilEvents(soil: Sample[], riseDelta?: number): SoilEvents {
+	const rises = findRises(soil, riseDelta);
+	return { rises: rises.map((i) => soil[i].t), drops: findDrops(soil, rises) };
+}
+
+/**
+ * Il sensore è crollato fra l'acqua precedente e `until`? Allora le letture di
+ * questo ciclo stanno su un livello diverso da quello della scala, e il loro
+ * minimo non dice a che punto la pianta viene innaffiata.
+ */
+function droppedBefore(events: SoilEvents, until: number): boolean {
+	const previousRise = events.rises.filter((t) => t < until).pop() ?? -Infinity;
+	return events.drops.some((d) => d.t > previousRise && d.t <= until);
+}
+
 /**
  * Cosa ha visto il sensore attorno a un'irrigazione, o `null` se non ha visto niente.
  *
@@ -235,7 +256,7 @@ function settledLevel(soil: Sample[], riseAt: number): number | null {
  * `withSource`, così lo stesso numero si può archiviare e rileggere quando le
  * letture non ci sono più, anche se nel frattempo la provenienza è cambiata.
  */
-function observeWatering(soil: Sample[], w: number, riseDelta?: number): RawObservation | null {
+function observeWatering(soil: Sample[], events: SoilEvents, w: number, riseDelta?: number): RawObservation | null {
 	// L'istante registrato non coincide con l'irrigazione vera: col prompt "hai
 	// innaffiato?" l'azione viene salvata quando il sensore è GIÀ salito, e la
 	// conferma può arrivare ore dopo. Perciò si guarda dentro una finestra ampia
@@ -262,7 +283,8 @@ function observeWatering(soil: Sample[], w: number, riseDelta?: number): RawObse
 	// che insegnare un punto secco preso dallo schizzo dell'irrigazione stessa —
 	// era esattamente così che una pianta innaffiata al 38% imparava "secco = 53%".
 	const spanMs = beforeRise.length > 1 ? beforeRise[beforeRise.length - 1].t - beforeRise[0].t : 0;
-	const dryUsable = beforeRise.length >= MIN_DRY_SAMPLES && spanMs >= MIN_DRY_SPAN_MS;
+	const dryUsable = beforeRise.length >= MIN_DRY_SAMPLES && spanMs >= MIN_DRY_SPAN_MS
+		&& !droppedBefore(events, rise != null ? around[rise].t : w);
 
 	return {
 		dry: dryUsable ? Math.min(...beforeRise.map(sampleTrough)) : null,
@@ -292,8 +314,9 @@ function withSource({ at, source, amount }: WateringEvent, raw: RawObservation):
  */
 function observeCycles(soil: Sample[], waterings: WateringEvent[], riseDelta?: number): CycleObservation[] {
 	const observations: CycleObservation[] = [];
+	const seen = soilEvents(soil, riseDelta);
 	for (const event of waterings) {
-		const raw = observeWatering(soil, event.at, riseDelta);
+		const raw = observeWatering(soil, seen, event.at, riseDelta);
 		if (raw) observations.push(withSource(event, raw));
 	}
 	return observations;
@@ -317,6 +340,7 @@ function observeCycles(soil: Sample[], waterings: WateringEvent[], riseDelta?: n
 function observeCyclesArchived(
 	plantId: string,
 	soil: Sample[],
+	seen: SoilEvents,
 	waterings: WateringEvent[],
 	now: number,
 	riseDelta?: number,
@@ -333,8 +357,11 @@ function observeCyclesArchived(
 		// picco non vale come 100%, quindi insegnano solo il punto secco.
 		const raw: RawObservation | null = frozen && frozen.at === event.at && !windowComplete
 			? { dry: frozen.dry, wet: frozen.wet, settled: frozen.settled ?? null }
-			: observeWatering(soil, event.at, riseDelta);
+			: observeWatering(soil, seen, event.at, riseDelta);
 		if (!raw) continue;
+		// Il crollo che aveva scartato questo punto secco può essere avvenuto settimane
+		// prima dell'acqua, quindi esce dallo storico prima di lei: lo scarto resta.
+		if (frozen && frozen.at === event.at && frozen.dry == null) raw.dry = null;
 
 		observations.push(withSource(event, raw));
 		// Si archivia solo a finestra chiusa: prima il picco può ancora salire e il
@@ -379,12 +406,13 @@ function resolveWetPoint(wetValues: number[]): number {
 function calibrate(
 	plantId: string,
 	soil: Sample[],
+	seen: SoilEvents,
 	waterings: WateringEvent[],
 	now: number,
 	fallbackDry?: number,
 	riseDelta?: number,
 ): SoilCalibration | null {
-	const all = observeCyclesArchived(plantId, soil, waterings, now, riseDelta);
+	const all = observeCyclesArchived(plantId, soil, seen, waterings, now, riseDelta);
 
 	// In ordine cronologico, ogni irrigazione viene giudicata con la scala in vigore
 	// QUANDO è stata data: se la pianta era ancora sopra il 40% della scala era un rabbocco,
@@ -504,7 +532,11 @@ export function wettingTimes(soil: Sample[], waterings: number[], riseDelta?: nu
 	return merged;
 }
 
-/** Velocità di asciugatura del ciclo in corso; se non basta, media dei cicli passati. */
+/**
+ * Velocità di asciugatura del ciclo in corso; se non basta, media dei cicli passati.
+ * `waterings` sono gli istanti da cui la curva riparte: acqua, ma anche crolli del
+ * sensore, o lo scalino finirebbe nella pendenza come se fosse asciugatura.
+ */
 function estimateDryRate(soil: Sample[], waterings: number[]): { rate: number; r2: number } | null {
 	const segments: Sample[][] = [];
 	const lastWater = waterings[waterings.length - 1];
@@ -576,10 +608,17 @@ export function predictWatering(
 	const waterings = events.map((e) => e.at);
 	const cycleInfo = averageCycle(waterings);
 
+	const seen = soilEvents(soil, plant.sensors?.soilJumpDelta);
 	const calibration = hasSoilSensor
-		? calibrate(plant.id, soil, events, now, plant.sensors?.soilHumidityThreshold, plant.sensors?.soilJumpDelta)
+		? calibrate(plant.id, soil, seen, events, now, plant.sensors?.soilHumidityThreshold, plant.sensors?.soilJumpDelta)
 		: null;
-	const dryRate = soil.length > 0 ? estimateDryRate(soil, wettingTimes(soil, waterings, plant.sensors?.soilJumpDelta)) : null;
+	const wettings = wettingTimes(soil, waterings, plant.sensors?.soilJumpDelta);
+	const dryRate = soil.length > 0
+		? estimateDryRate(soil, [...wettings, ...seen.drops.map((d) => d.t)].sort((a, b) => a - b))
+		: null;
+	// Un crollo dopo l'ultima acqua: da allora la % non è più confrontabile con la scala.
+	const lastDrop = seen.drops[seen.drops.length - 1];
+	const sensorDrop = lastDrop && lastDrop.t > (wettings[wettings.length - 1] ?? -Infinity) ? lastDrop : null;
 
 	// Stima dal sensore: quanto manca a scendere fino al livello a cui innaffi.
 	let sensorDays: number | null = null;
@@ -618,6 +657,7 @@ export function predictWatering(
 	} else if ((cycles >= 2 && dryRate != null) || cycles >= CONFIDENT_CYCLES) {
 		confidence = 'medium';
 	}
+	if (sensorDrop && confidence === 'high') confidence = 'medium';
 
 	// Durata del ciclo misurata sulla pianta: dal terreno pieno al livello a cui
 	// innaffi, alla velocità con cui si sta asciugando. Serve al suggerimento del
@@ -644,5 +684,8 @@ export function predictWatering(
 		cycles,
 		confidence,
 		source,
+		...(sensorDrop
+			? { sensorDrop: { at: new Date(sensorDrop.t).toISOString(), from: round(sensorDrop.from), to: round(sensorDrop.to) } }
+			: {}),
 	};
 }

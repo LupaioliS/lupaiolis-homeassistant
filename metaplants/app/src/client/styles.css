@@ -327,6 +327,11 @@ header h1 {
   color: #1d4ed8;
 }
 
+.amount-feedback.moved {
+  background: #fffbeb;
+  color: #92400e;
+}
+
 /* Apre/chiude il grafico dell'umidità: sta fra le pillole e ne condivide la forma. */
 .chart-toggle {
   border: none;

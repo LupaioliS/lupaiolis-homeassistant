@@ -95,6 +95,7 @@ function pendingExpired(sensors: PlantSensors, now: number): boolean {
 // lavoro buttato. Si rifà quando cambia la lettura, l'ultimo campione o la pianta,
 // e comunque ogni PREDICTION_MAX_AGE_MS perché "fra N giorni" scorre col tempo.
 const PREDICTION_MAX_AGE_MS = 5 * 60 * 1000;
+const SOIL_BUCKET_MS = 15 * 60 * 1000;
 interface PredictionMemo {
 	key: string;
 	at: number;
@@ -106,7 +107,10 @@ const predictionMemo = new Map<string, PredictionMemo>();
 function memoKey(plant: Plant, currentSoil: number | null): string {
 	const last = getLastSample(plant.id, 'soil');
 	const s = plant.sensors;
-	return [s?.soilHumidity, currentSoil, last?.t, last?.v, last?.peak, last?.trough, plant.lastWatered, s?.soilHumidityThreshold, s?.soilJumpDelta].join('|');
+	// L'ora del campione aperto avanza ad ogni lettura anche a valore fermo: nella
+	// chiave va il suo quarto d'ora, o la cache non serve mai (era così fino alla 1.18.0).
+	const bucket = last ? Math.floor(last.t / SOIL_BUCKET_MS) : null;
+	return [s?.soilHumidity, currentSoil, bucket, last?.v, last?.peak, last?.trough, plant.lastWatered, s?.soilHumidityThreshold, s?.soilJumpDelta].join('|');
 }
 
 function computePrediction(plant: Plant, currentSoil: number | null, now: number, force = false): PredictionMemo {

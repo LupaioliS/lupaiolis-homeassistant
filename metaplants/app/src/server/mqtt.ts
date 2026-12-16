@@ -1,6 +1,6 @@
 import mqtt from 'mqtt';
 import type { Plant, WaterSource } from '../shared/types';
-import { DAY_MS, describeDue, describeWaterDue, getCurrentSeason, getIntervalForSeason, type DueInfo } from '../shared/schedule';
+import { DAY_MS, HOUR_MS, describeDue, describeWaterDue, getCurrentSeason, getIntervalForSeason, type DueInfo } from '../shared/schedule';
 import { assessSoil } from '../shared/soil';
 import { store } from './store';
 import { broadcast } from './events';
@@ -25,6 +25,44 @@ function publishIfChanged(topic: string, payload: string) {
 	if (lastPublished.get(topic) === payload) return;
 	lastPublished.set(topic, payload);
 	client.publish(topic, payload, { retain: true });
+}
+
+/**
+ * Numeri tenuti fermi finché non cambiano per davvero.
+ *
+ * La stima si rifà ad ogni poll e "fra N giorni" scorre da sé, quindi data prevista
+ * e letture cambiavano di un soffio ogni 20 secondi. Home Assistant registra una
+ * riga per ogni cambio e una copia degli attributi (~1.5 KB) per ogni versione
+ * diversa, moltiplicata per le entità che li condividono: sul server vero erano
+ * 150.000 righe e ~180 MB al giorno per 11 piante. Qui si ripubblica solo quando il
+ * valore si è allontanato dall'ultimo pubblicato di almeno `tolerance`.
+ */
+const steadyValues = new Map<string, number>();
+
+function steady(key: string, value: number | null | undefined, tolerance: number): number | null {
+	if (value == null || !Number.isFinite(value)) {
+		steadyValues.delete(key);
+		return null;
+	}
+	const previous = steadyValues.get(key);
+	if (previous != null && Math.abs(value - previous) < tolerance) return previous;
+	steadyValues.set(key, value);
+	return value;
+}
+
+/**
+ * La data prevista, all'ora intera. Più è lontana meno è precisa: uno scatto del
+ * sensore sposta di mezza giornata una stima a 20 giorni, e non è una notizia.
+ */
+function steadyNextWatering(plantId: string, at: number, now: number): number {
+	const tolerance = Math.min(DAY_MS, Math.max(HOUR_MS, (at - now) * 0.1));
+	return Math.round(steady(`${plantId}:next`, at, tolerance)! / HOUR_MS) * HOUR_MS;
+}
+
+/** Giorni che mancano: al decimo negli ultimi due, a mezze giornate prima. */
+function coarseDays(plantId: string, days: number): number {
+	const step = days < 2 ? 0.1 : 0.5;
+	return Number((Math.round(steady(`${plantId}:days`, days, step)! / step) * step).toFixed(1));
 }
 
 export function connectMqtt(): Promise<void> {
@@ -190,7 +228,7 @@ function publishDiscovery(plant: Plant) {
 			object_id: `${slug}_fertilizing`,
 			unique_id: `${deviceId}_fertilizing`,
 			state_topic: `${TOPIC_PREFIX}/plant/${slug}/fertilizing`,
-			json_attributes_topic: `${TOPIC_PREFIX}/plant/${slug}/attributes`,
+			json_attributes_topic: `${TOPIC_PREFIX}/plant/${slug}/care_attributes`,
 			device,
 			icon: 'mdi:bottle-tonic',
 			availability,
@@ -206,7 +244,7 @@ function publishDiscovery(plant: Plant) {
 			object_id: `${slug}_repotting`,
 			unique_id: `${deviceId}_repotting`,
 			state_topic: `${TOPIC_PREFIX}/plant/${slug}/repotting`,
-			json_attributes_topic: `${TOPIC_PREFIX}/plant/${slug}/attributes`,
+			json_attributes_topic: `${TOPIC_PREFIX}/plant/${slug}/care_attributes`,
 			device,
 			icon: 'mdi:flower-pollen',
 			availability,
@@ -222,7 +260,7 @@ function publishDiscovery(plant: Plant) {
 			object_id: `${slug}_pruning`,
 			unique_id: `${deviceId}_pruning`,
 			state_topic: `${TOPIC_PREFIX}/plant/${slug}/pruning`,
-			json_attributes_topic: `${TOPIC_PREFIX}/plant/${slug}/attributes`,
+			json_attributes_topic: `${TOPIC_PREFIX}/plant/${slug}/care_attributes`,
 			device,
 			icon: 'mdi:content-cut',
 			availability,
@@ -447,9 +485,9 @@ function publishState(plant: Plant) {
 	// Next watering/fertilizing dates, last repotted/pruned dates — for automations (ISO 8601, device_class timestamp)
 	// Col sensore il calendario non decide: la data utile è quella della stima, se c'è.
 	// Una data di calendario già passata farebbe scattare automazioni a terreno umido.
-	const nextWateringAt = soil.source !== 'none' && !soil.needsWater
-		? (prediction ? new Date(prediction.nextWateringAt).getTime() : null)
-		: waterDue.dueAt;
+	const now = Date.now();
+	const predictedAt = prediction ? steadyNextWatering(plant.id, new Date(prediction.nextWateringAt).getTime(), now) : null;
+	const nextWateringAt = soil.source !== 'none' && !soil.needsWater ? predictedAt : waterDue.dueAt;
 	const nextWatering = nextWateringAt != null ? new Date(nextWateringAt).toISOString() : '';
 	publishIfChanged(`${TOPIC_PREFIX}/plant/${slug}/watering_next`, nextWatering);
 
@@ -475,8 +513,9 @@ function publishState(plant: Plant) {
 	};
 	publishIfChanged(`${TOPIC_PREFIX}/plant/${slug}/health_attributes`, JSON.stringify(healthAttrs));
 
-	// Full attributes
-	const attributes = {
+	// Gli attributi della scheda: cambiano solo quando fai qualcosa. Li portano anche
+	// concimazione, rinvaso e potatura, che della stima dell'acqua non se ne fanno niente.
+	const careAttributes = {
 		species: plant.species,
 		location: plant.location,
 		purchase_date: plant.purchaseDate || null,
@@ -494,18 +533,25 @@ function publishState(plant: Plant) {
 			product: p.productName, date: p.date, reason: p.reason,
 		})),
 		notes: plant.notes || null,
+	};
+	publishIfChanged(`${TOPIC_PREFIX}/plant/${slug}/care_attributes`, JSON.stringify(careAttributes));
+
+	// Full attributes
+	const held = (name: string, value: number | null | undefined, tolerance: number) => steady(`${plant.id}:${name}`, value, tolerance);
+	const attributes = {
+		...careAttributes,
 		// Stima interna (predict.ts): utile per automazioni "innaffia quando manca poco"
 		// senza dover creare entità dedicate.
 		prediction: prediction
 			? {
-				next_watering: prediction.nextWateringAt,
-				days_left: prediction.daysLeft,
+				next_watering: new Date(predictedAt!).toISOString(),
+				days_left: coarseDays(plant.id, prediction.daysLeft),
 				confidence: prediction.confidence,
 				source: prediction.source,
-				dry_rate_per_day: prediction.dryRatePerDay,
+				dry_rate_per_day: held('rate', prediction.dryRatePerDay, 0.1),
 				// Durata del ciclo misurata sulla curva, non sulle abitudini: è il numero
 				// che il suggerimento del programma stagionale propone.
-				full_cycle_days: prediction.fullCycleDays,
+				full_cycle_days: held('cycle', prediction.fullCycleDays, 1),
 				soil_dry_point: prediction.calibration?.dryPoint ?? null,
 				soil_wet_point: prediction.calibration?.wetPoint ?? null,
 				soil_humidity_calibrated: prediction.normalizedSoilHumidity,
@@ -516,15 +562,17 @@ function publishState(plant: Plant) {
 				// Le singole irrigazioni dietro ai due punti: senza queste, una lettura
 				// anomala in un ciclo sposta la scala e non si vede da nessuna parte.
 				soil_calibration_cycles: prediction.calibration?.observations ?? [],
+				// La lettura è crollata dopo l'ultima acqua: il sensore si è mosso.
+				sensor_drop_at: prediction.sensorDrop?.at ?? null,
 			}
 			: null,
 		// Lettura grezza del sensore e chi sta facendo scattare l'allerta ('ai' = scala
 		// calibrata, 'raw' = soglia manuale, 'none' = nessun sensore terreno).
-		soil_humidity_raw: soil.raw,
+		soil_humidity_raw: held('raw', soil.raw, 0.5),
 		soil_alert_source: soil.source,
 		// Cosa imparerebbe la scala se un'irrigazione venisse registrata adesso
 		// (null = quel momento non insegnerebbe nessun punto secco).
-		soil_next_dry_point: currentReadings?.nextDryPoint ?? null,
+		soil_next_dry_point: held('nextDry', currentReadings?.nextDryPoint, 1),
 	};
 	publishIfChanged(`${TOPIC_PREFIX}/plant/${slug}/attributes`, JSON.stringify(attributes));
 }
@@ -555,7 +603,7 @@ export function removePlant(plant: Plant) {
 	discoveredPlants.delete(plant.id);
 
 	// Remove discovery configs
-	const sensorTypes = ['watering', 'fertilizing', 'repotting', 'pruning', 'health', 'watering_next', 'fertilizing_next', 'repotting_last', 'pruning_last'];
+	const sensorTypes = ['watering', 'fertilizing', 'repotting', 'pruning', 'health', 'watering_next', 'fertilizing_next', 'repotting_last', 'pruning_last', 'soil_humidity_ai'];
 	for (const type of sensorTypes) {
 		client.publish(`${DISCOVERY_PREFIX}/sensor/${deviceId}/${type}/config`, '', { retain: true });
 	}
@@ -566,7 +614,7 @@ export function removePlant(plant: Plant) {
 	}
 
 	// Remove state topics
-	const stateTopics = ['watering', 'fertilizing', 'repotting', 'pruning', 'health', 'health_attributes', 'attributes', 'watering_next', 'fertilizing_next', 'repotting_last', 'pruning_last', 'soil_needs_water'];
+	const stateTopics = ['watering', 'fertilizing', 'repotting', 'pruning', 'health', 'health_attributes', 'attributes', 'care_attributes', 'watering_next', 'fertilizing_next', 'repotting_last', 'pruning_last', 'soil_needs_water', 'soil_humidity_ai'];
 	for (const t of stateTopics) {
 		const topic = `${TOPIC_PREFIX}/plant/${slug}/${t}`;
 		client.publish(topic, '', { retain: true });

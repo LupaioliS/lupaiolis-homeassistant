@@ -6,6 +6,7 @@ import { pipeline } from 'stream/promises';
 import type { SeasonalSchedule, PlantSensors, WaterSource, WaterAmount, SoilFeel, PlantAction, PlantActionPatch, PlantActionOptions } from '../../shared/types';
 import { DAY_MS, getCurrentSeason, getIntervalForSeason } from '../../shared/schedule';
 import { store, UPLOADS_DIR, ensureUploadsDir, normalizeDate } from '../store';
+import { seasonChosen } from '../seasonStart';
 import { publishPlant, publishAllPlants, removePlant, republishPlant } from '../mqtt';
 import { broadcast } from '../events';
 import { getAllReadings, getReadings, refreshPlantReadings, refreshPrediction } from '../sensors';
@@ -143,7 +144,9 @@ export const plantRoutes: FastifyPluginAsync = async (fastify) => {
 			lastPruned,
 			recommendedFertilizer,
 			notes,
-			sensors
+			sensors,
+			// I numeri scritti nel form li ha scelti qualcuno, anche se sono quelli proposti.
+			seasonStart: seasonChosen(),
 		});
 		publishPlant(plant);
 		broadcast({ type: 'plant-created', plant });
@@ -183,11 +186,15 @@ export const plantRoutes: FastifyPluginAsync = async (fastify) => {
 			body.fertilizingIntervalDays = getIntervalForSeason(body.fertilizingSchedule, season, body.fertilizingIntervalDays ?? 14);
 		}
 
+		// Intervallo di questa stagione cambiato a mano: il controllo di inizio stagione non lo tocca più.
+		const before = store.getPlant(request.params.id)?.wateringSchedule?.[season];
+		const chosen = body.wateringSchedule && body.wateringSchedule[season] !== before ? { seasonStart: seasonChosen() } : {};
+
 		if (body.sensors) {
 			body.sensors = mergeServerOwnedSensors(body.sensors, store.getPlant(request.params.id)?.sensors);
 		}
 
-		const plant = store.updatePlant(request.params.id, body);
+		const plant = store.updatePlant(request.params.id, { ...body, ...chosen });
 		if (!plant) return reply.status(404).send({ error: 'Plant not found' });
 		republishPlant(plant);
 		broadcast({ type: 'plant-updated', plant });

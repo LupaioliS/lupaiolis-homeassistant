@@ -172,6 +172,7 @@ export const it = {
 		scheduleDue: 'Da programma stagionale',
 	},
 	prediction: {
+		sensorMoved: '👆 Il {date} la lettura è scesa di colpo da {from}% a {to}%: forse il sensore si è mosso. Tocca il terreno prima di innaffiare.',
 		label: 'Stima',
 		now: 'adesso',
 		inDays: '~{days}g',
@@ -242,6 +243,8 @@ export const it = {
 		fertilizing: 'Concimazione (giorni)',
 		suggested: 'Suggerito dallo storico delle irrigazioni — clicca per applicare',
 		suggestedFromModel: 'Misurato sulla curva del terreno: quanto ci mette ad asciugarsi fino al livello a cui innaffi — clicca per applicare',
+		seasonStart_measured: '🔎 {season}: partita da {to} giorni invece dei {from} predefiniti, dal ciclo misurato dal sensore. Cambiala pure.',
+		seasonStart_previous: '🔎 {season}: partita da {to} giorni invece dei {from} predefiniti, dal ritmo della stagione prima. Cambiala pure.',
 		newSuggestionWater: '💡 Nuovo suggerimento per {season}: bagna ogni {days}g',
 		newSuggestionWaterModel: '🧠 Dalla curva: in {season} bagna ogni {days}g',
 		newSuggestionFertilize: '💡 Nuovo suggerimento per {season}: concima ogni {days}g',
@@ -330,6 +333,7 @@ export const it = {
 			resolve_health_issue: 'Segna il problema come risolto',
 			append_note: 'Aggiungi nota: "{text}"',
 			set_plant_info: 'Imposta {field}: {from}{value}',
+			update_memo: 'Modifica l\'appunto: "{text}"',
 		},
 	},
 	locale: {

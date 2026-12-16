@@ -172,6 +172,7 @@ export const en = {
 		scheduleDue: 'Seasonal schedule due',
 	},
 	prediction: {
+		sensorMoved: '👆 On {date} the reading suddenly fell from {from}% to {to}%: the sensor may have moved. Touch the soil before watering.',
 		label: 'Estimate',
 		now: 'now',
 		inDays: '~{days}d',
@@ -242,6 +243,8 @@ export const en = {
 		fertilizing: 'Fertilizing (days)',
 		suggested: 'Suggested from your watering history — click to apply',
 		suggestedFromModel: 'Measured from the soil curve: how long it takes to dry down to the level you water at — click to apply',
+		seasonStart_measured: '🔎 {season}: started from {to} days instead of the default {from}, from the cycle the sensor measured. Change it if you like.',
+		seasonStart_previous: '🔎 {season}: started from {to} days instead of the default {from}, from the previous season\'s rhythm. Change it if you like.',
 		newSuggestionWater: '💡 New suggestion for {season}: water every {days}d',
 		newSuggestionWaterModel: '🧠 From the curve: in {season} water every {days}d',
 		newSuggestionFertilize: '💡 New suggestion for {season}: fertilize every {days}d',
@@ -330,6 +333,7 @@ export const en = {
 			resolve_health_issue: 'Mark the issue as resolved',
 			append_note: 'Add note: "{text}"',
 			set_plant_info: 'Set {field}: {from}{value}',
+			update_memo: 'Rewrite the note: "{text}"',
 		},
 	},
 	locale: {
