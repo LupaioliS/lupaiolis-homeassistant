@@ -90,6 +90,21 @@ is blocked for up to 10 minutes; devices already signed in keep working.
 
 The app needs a connection to the add-on: it doesn't work offline.
 
+### Phone Layout
+
+On a phone (installed app or Home Assistant) MetaPlants has its own layout, with
+a bar at the bottom:
+
+- **Today**: the plants that need something, driest first, and the assistant's
+  plan of the day
+- **Plants**: all of them, with search and sorting
+- **Assistant**: its questions and suggestions (only when it's on)
+- **More**: history, add plant, what "Today" shows, notifications
+
+Each plant is one line with its status and a button for the action it needs. Tap
+the line to open the plant in a panel: drag it up for the details, down to close
+it.
+
 ### With Tailscale
 
 The Tailscale add-on can publish MetaPlants as a Tailscale Service with its own
@@ -114,7 +129,7 @@ it.
 
 ### Notifications
 
-In the installed app, ⚙️ → **Get notifications**. On iPhone they need iOS 16.4 or
+In the installed app, **More** → **Get notifications**. On iPhone they need iOS 16.4 or
 later and only work from the app on the Home Screen.
 
 - **Morning summary**, once a day at `assistant_hour` (also without the

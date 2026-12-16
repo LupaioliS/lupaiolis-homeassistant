@@ -3,14 +3,14 @@ import type { AssistantMemo, AssistantState, Plant, PlantAction, WaterSource, Wa
 import { t } from '../i18n';
 import { api } from '../api';
 import { computeSeasonalSuggestions, getCurrentSeason } from '../season';
-import { describeDue, getIntervalForSeason, DAY_MS, type DueInfo } from '../plantStatus';
-import { assessWater, isPredictionDueNow, needsFingerTest } from '../../shared/waterStatus';
+import { amountHint, describeFertilizing, describeWater, formatPredictionEta, isDoneToday, issueLabel, lastActionValue } from '../careStatus';
 import { adviseAmount, WATER_AMOUNT_EMOJI } from '../waterAmount';
 import { withBase } from '../basePath';
 import { ActionDialog, type ActionDialogType, type ActionDialogResult } from './ActionDialog';
 import { WaterSplashEffect, DROPLET_FALL_DURATION_S, DROPLET_STAGGER_S, DROPLET_ARRIVAL_FRACTION, type SplashTarget } from './WaterSplashEffect';
 import { WaterFillOverlay, FILL_DURATION_MS, type FillTarget } from './WaterFillOverlay';
 import { FertilizeSproutEffect, SPROUT_DURATION_MS } from './FertilizeSproutEffect';
+import { FingerTestOptions } from './FingerTest';
 import { SoilHistoryChart } from './SoilHistoryChart';
 import { AssistantMemos } from './AssistantMemos';
 
@@ -23,12 +23,19 @@ interface PlantCardProps {
 	anchorId?: string;
 	onWater: (amount: WaterAmount | undefined, source?: WaterSource) => void | Promise<void>;
 	onFertilize: (amountGrams: number) => void | Promise<void>;
+	/** Prova del dito con il terreno ancora umido o bagnato. */
+	onCheck: (soil: SoilFeel) => void;
 	onEdit: () => void;
 	onRefresh: () => void;
 	onPatch: (plant: Plant) => void;
 	/** Appunti dell'assistente su questa pianta (vuoto se l'assistente è spento). */
 	assistantMemos?: AssistantMemo[];
 	onAssistantChange?: (state: AssistantState) => void;
+	/**
+	 * Presente quando la scheda sta nel pannello del telefono: stato e azioni in
+	 * cima, il resto sotto. `expand` porta il pannello a tutta altezza.
+	 */
+	sheet?: { expand: () => void };
 }
 
 // Stessi simboli del selettore nel dialog dell'acqua e dei marker sul grafico.
@@ -61,29 +68,6 @@ function getSoilHumidityStyle(value: number, dryReference: number, wetReference?
 	};
 }
 
-function getStatus(lastAction: string | undefined, intervalDays: number): { overdue: boolean; label: string; dueAt: number | null } {
-	return statusFromDue(describeDue(lastAction, intervalDays));
-}
-
-function statusFromDue(due: DueInfo): { overdue: boolean; label: string; dueAt: number | null } {
-	if (due.dueAt === null) return { overdue: true, label: t('status.neverDone'), dueAt: null };
-
-	if (due.overdue) {
-		const label = due.overdueMs < DAY_MS
-			? `${t('status.hoursAgo').replace('{hours}', String(due.overdueHours))} (${t('status.overdue')})`
-			: `${t('status.daysAgo').replace('{days}', String(due.overdueDays))} (${t('status.overdue')})`;
-		return { overdue: true, label, dueAt: due.dueAt };
-	}
-
-	// Giorni di CALENDARIO, non frazioni arrotondate per eccesso: "tra 2g" significa
-	// che scade dopodomani, non "fra un tempo che potrebbe finire domani mattina".
-	if (due.remainingMs < DAY_MS) {
-		return { overdue: false, label: t('status.inHours').replace('{hours}', String(due.remainingHours)), dueAt: due.dueAt };
-	}
-	if (due.remainingDays <= 1) return { overdue: false, label: t('status.tomorrow'), dueAt: due.dueAt };
-	return { overdue: false, label: t('status.inDays').replace('{days}', String(due.remainingDays)), dueAt: due.dueAt };
-}
-
 function formatDate(dateStr?: string): string {
 	if (!dateStr) return '-';
 	return new Date(dateStr).toLocaleDateString();
@@ -107,16 +91,6 @@ function formatDateTime(timestamp: number): string {
 		hour: '2-digit',
 		minute: '2-digit',
 	});
-}
-
-/** "adesso" / "~5h" / "~3g": la stima è una durata, non una data di calendario. */
-function formatPredictionEta(prediction: WateringPrediction): string {
-	if (isPredictionDueNow(prediction)) return t('prediction.now');
-	if (prediction.daysLeft < 1) {
-		const hours = Math.max(1, Math.round(prediction.daysLeft * 24));
-		return t('prediction.inHours').replace('{hours}', String(hours));
-	}
-	return t('prediction.inDays').replace('{days}', String(Math.round(prediction.daysLeft)));
 }
 
 // I dettagli sono restituiti come righe separate, non come stringa già unita:
@@ -227,14 +201,6 @@ function InfoPill({ id, className, style, lines, openId, onToggle, innerRef, chi
 	);
 }
 
-/** Fatto oggi, nel giorno LOCALE: confrontare le date ISO (UTC) sbagliava fra mezzanotte e le 2. */
-export function isDoneToday(dateStr?: string): boolean {
-	if (!dateStr) return false;
-	const done = new Date(dateStr);
-	if (Number.isNaN(done.getTime())) return false;
-	return done.toDateString() === new Date().toDateString();
-}
-
 const defaultSchedule: SeasonalSchedule = { spring: 3, summer: 2, autumn: 5, winter: 7 };
 
 const pestOptions: PestType[] = ['aphids', 'spider_mites', 'mealybugs', 'scale', 'whiteflies', 'thrips', 'fungus_gnats', 'slugs'];
@@ -280,7 +246,7 @@ function ActionButton({ disabled: initialDisabled, className, onClick, label }: 
 	);
 }
 
-export function PlantCard({ plant, readings, actions, anchorId, onWater, onFertilize, onEdit, onRefresh, onPatch, assistantMemos, onAssistantChange }: PlantCardProps) {
+export function PlantCard({ plant, readings, actions, anchorId, onWater, onFertilize, onCheck, onEdit, onRefresh, onPatch, assistantMemos, onAssistantChange, sheet }: PlantCardProps) {
 	const [showHealth, setShowHealth] = useState(false);
 	const [showProducts, setShowProducts] = useState(false);
 	const [issueType, setIssueType] = useState<HealthIssueType>('pest');
@@ -298,6 +264,7 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 	// Il grafico si monta (e quindi scarica lo storico) solo quando viene aperto:
 	// altrimenti sarebbe una richiesta per scheda ad ogni caricamento della pagina.
 	const [showChart, setShowChart] = useState(false);
+	const [showPhoto, setShowPhoto] = useState(false);
 	const cardRef = useRef<HTMLDivElement>(null);
 	const waterPillRef = useRef<HTMLSpanElement>(null);
 	const waterButtonRef = useRef<HTMLDivElement>(null);
@@ -309,10 +276,8 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 	const [sproutTargets, setSproutTargets] = useState<FillTarget[]>([]);
 
 	const season = getCurrentSeason();
-	const fertIntervalDays = getIntervalForSeason(plant.fertilizingSchedule, season, plant.fertilizingIntervalDays ?? 14);
-	const fertStatus = getStatus(plant.lastFertilized, fertIntervalDays);
-
-	const water = assessWater(plant, readings, season);
+	const fertStatus = describeFertilizing(plant, season);
+	const { water, status: waterStatus, icon: waterIcon, scheduleStatus, fingerTest, moistEta } = describeWater(plant, readings, season);
 	const prediction = water.prediction;
 	const soilThreshold = plant.sensors?.soilHumidityThreshold;
 	// Il punto "asciutto" appreso descrive la pianta meglio della soglia scritta a mano.
@@ -320,43 +285,7 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 	const soilNeedsWater = water.soilNeedsWater;
 	// % sulla scala della pianta: quando c'è è lei a comandare, e la grezza scala a margine.
 	const normalizedSoil = water.soil.normalized;
-	const scheduleStatus = statusFromDue(water.due);
-	// Senza sensore del terreno il calendario non dice "innaffia" ma "tocca il terreno".
-	const fingerTest = needsFingerTest(plant, water);
 	const lastCheck = water.due.check;
-
-	// Col sensore che dice "non ancora", fra quanto secondo la stima. Non quando la
-	// stima è già a zero (con il terreno umido si è solo sbagliata) né quando sta
-	// ancora imparando: un "~2g" a bassa confidenza sembrerebbe una promessa.
-	const moistEta = water.soil.source !== 'none' && prediction && !isPredictionDueNow(prediction) && prediction.confidence !== 'low'
-		? formatPredictionEta(prediction)
-		: null;
-
-	// Finché la stima non ha imparato abbastanza resta a margine: qui comanda solo
-	// quando assessWater la promuove (confidence alta).
-	const waterStatus = soilNeedsWater
-		? {
-			overdue: true,
-			label: water.soil.source === 'ai' ? t('status.aiSoilWater') : t('status.soilSensorWater'),
-			dueAt: scheduleStatus.dueAt,
-		}
-		// Il sensore dice "non ancora": il calendario scaduto non conta, e una stima
-		// arrivata a zero mentre il terreno è ancora umido si è solo sbagliata.
-		: water.source === 'soil' || (water.source === 'prediction' && prediction && isPredictionDueNow(prediction))
-			? {
-				overdue: false,
-				// Una sola risposta a "quando": la stima sta qui, non in una pillola a parte.
-				label: moistEta ? `${t('status.soilStillMoist')} · ${moistEta}` : t('status.soilStillMoist'),
-				dueAt: scheduleStatus.dueAt,
-			}
-		: water.source === 'prediction' && prediction
-			? { overdue: water.overdue, label: `🧠 ${formatPredictionEta(prediction)}`, dueAt: scheduleStatus.dueAt }
-			: fingerTest
-				? { ...scheduleStatus, label: t('check.prompt') }
-				: lastCheck
-					? { ...scheduleStatus, label: `${t('check.recheck')} ${scheduleStatus.label}` }
-					: scheduleStatus;
-	const waterIcon = water.source === 'schedule' && !soilNeedsWater && (fingerTest || lastCheck) ? '👆' : '💧';
 
 	const waterInfo = [
 		...((water.source === 'prediction' || moistEta) && prediction ? buildPredictionInfo(prediction) : []),
@@ -427,18 +356,11 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 		[allActions, season],
 	);
 
-	const lastOfType = (type: string, field: 'amountMl' | 'amountGrams' | 'potSizeCm'): number | null => {
-		const match = [...allActions].reverse().find((a) => a.type === type && a[field] != null);
-		return match ? (match[field] as number) : null;
-	};
 	// Quanta acqua proporre, e — col sensore — se l'ultima dose bastava.
 	const amountAdvice = adviseAmount(allActions, prediction, plant.lastWatered);
 	const amountFeedback = amountAdvice.feedback;
-	const amountHint = amountFeedback
-		? t(amountFeedback.enough ? 'amount.hintEnough' : 'amount.hintMore').replace('{fill}', String(amountFeedback.fill))
-		: null;
-	const lastFertGrams = lastOfType('fertilize', 'amountGrams');
-	const lastPotSizeCm = lastOfType('repot', 'potSizeCm');
+	const lastFertGrams = lastActionValue(allActions, 'fertilize', 'amountGrams');
+	const lastPotSizeCm = lastActionValue(allActions, 'repot', 'potSizeCm');
 
 	const rememberAction = (type: PlantAction['type'], options: { amount?: WaterAmount; amountGrams?: number; potSizeCm?: number; source?: WaterSource; soil?: SoilFeel } = {}) => {
 		setLocalActions((prev) => [...prev, {
@@ -552,10 +474,8 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 			await waterNow(amountAdvice.suggested, 'manual');
 			return;
 		}
-		const date = new Date().toISOString();
 		rememberAction('check', { soil: feel });
-		onPatch({ ...plant, lastSoilCheck: { date, soil: feel } });
-		api.logAction(plant.id, 'check', { soil: feel }).catch(onRefresh);
+		onCheck(feel);
 	};
 
 	const handlePrune = async () => {
@@ -634,37 +554,94 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 		}
 	};
 
-	const getIssueLabel = (issue: HealthIssue): string => {
-		const category = issue.type === 'pest' ? 'pests' : issue.type === 'disease' ? 'diseases' : 'fungi';
-		return t(`${category}.${issue.name}`);
-	};
-
 	const activeIssues = (plant.healthIssues ?? []).filter((i) => !i.resolvedDate);
 	const resolvedIssues = (plant.healthIssues ?? []).filter((i) => i.resolvedDate);
 
+	// Pezzi che nel pannello del telefono stanno in un punto diverso dalla scheda.
+	const purchaseRow = plant.purchaseDate && (
+		<div className="info-row">🛒 {t('plant.purchaseDate')}: {formatDate(plant.purchaseDate)}</div>
+	);
+	const healthAlert = activeIssues.length > 0 && (
+		<div className="health-alert">
+			⚠️ {activeIssues.map((i) => issueLabel(i)).join(', ')}
+		</div>
+	);
+	const mainActions = (
+		<>
+			<div ref={waterButtonRef} className="action-btn-measure-wrap">
+				<ActionButton disabled={isDoneToday(plant.lastWatered)} className="btn btn-water" onClick={() => setActiveDialog('water')} label={`💧 ${t('actions.water')}`} />
+			</div>
+			<div ref={fertButtonRef} className="action-btn-measure-wrap">
+				<ActionButton disabled={isDoneToday(plant.lastFertilized)} className="btn btn-fertilize" onClick={() => setActiveDialog('fertilize')} label={`🧪 ${t('actions.fertilize')}`} />
+			</div>
+			{!plant.sensors?.soilHumidity && !fingerTest && (
+				<button
+					type="button"
+					className={`btn btn-secondary ${showCheck ? 'active' : ''}`}
+					onClick={() => setShowCheck((v) => !v)}
+					title={t('actions.check')}
+					aria-expanded={showCheck}
+				>
+					👆
+				</button>
+			)}
+		</>
+	);
+	const secondaryActions = (
+		<>
+			<ActionButton disabled={isDoneToday(plant.lastRepotted)} className="btn btn-secondary" onClick={() => setActiveDialog('repot')} label={`🪴 ${t('actions.repot')}`} />
+			<ActionButton disabled={isDoneToday(plant.lastPruned)} className="btn btn-secondary" onClick={handlePrune} label={`✂️ ${t('actions.prune')}`} />
+			<button className="btn btn-secondary" onClick={onEdit}>✏️</button>
+		</>
+	);
+
 	return (
-		<div className="plant-card" id={anchorId} ref={cardRef}>
+		<div className={sheet ? 'plant-card plant-card-sheet' : 'plant-card'} id={anchorId} ref={cardRef}>
 			<WaterSplashEffect targets={splashTargets} onSettle={handleDropletSettle} />
 			<WaterFillOverlay targets={fillTargets} />
 			<FertilizeSproutEffect targets={sproutTargets} />
-			{plant.imageUrl && (
-				<img
-					className="plant-photo"
-					src={withBase(plant.imageUrl)}
-					alt={plant.name}
-					loading="lazy"
-					decoding="async"
-					width={400}
-					height={160}
-				/>
+			{sheet ? (
+				<>
+					<div className="sheet-plant-head">
+						{plant.imageUrl && (
+							<button
+								type="button"
+								className="sheet-plant-thumb"
+								onClick={() => { setShowPhoto((v) => !v); sheet.expand(); }}
+								aria-label={t('plant.photo')}
+								aria-expanded={showPhoto}
+							>
+								<img src={withBase(plant.imageUrl)} alt="" decoding="async" width={64} height={64} />
+							</button>
+						)}
+						<div>
+							<h3>{plant.name}{plant.nickname && <span className="nickname"> "{plant.nickname}"</span>}</h3>
+							<div className="species">{plant.species}</div>
+							<div className="location">📍 {plant.location}</div>
+						</div>
+					</div>
+					{showPhoto && plant.imageUrl && <img className="sheet-plant-photo" src={withBase(plant.imageUrl)} alt={plant.name} />}
+				</>
+			) : (
+				<>
+					{plant.imageUrl && (
+						<img
+							className="plant-photo"
+							src={withBase(plant.imageUrl)}
+							alt={plant.name}
+							loading="lazy"
+							decoding="async"
+							width={400}
+							height={160}
+						/>
+					)}
+					<h3>{plant.name}{plant.nickname && <span className="nickname"> "{plant.nickname}"</span>}</h3>
+					<div className="species">{plant.species}</div>
+					<div className="location">📍 {plant.location}</div>
+				</>
 			)}
-			<h3>{plant.name}{plant.nickname && <span className="nickname"> "{plant.nickname}"</span>}</h3>
-			<div className="species">{plant.species}</div>
-			<div className="location">📍 {plant.location}</div>
 
-			{plant.purchaseDate && (
-				<div className="info-row">🛒 {t('plant.purchaseDate')}: {formatDate(plant.purchaseDate)}</div>
-			)}
+			{!sheet && purchaseRow}
 
 			<div className="status">
 				<InfoPill
@@ -692,18 +669,7 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 			{(fingerTest || showCheck) && (
 				<div className="finger-test">
 					<div className="finger-test-question">👆 {t('check.question')}</div>
-					<div className="finger-test-options">
-						<button type="button" className="btn btn-water" onClick={() => handleFingerTest('dry')}>
-							🏜️ {t('check.dry')}
-						</button>
-						<button type="button" className="btn btn-secondary" onClick={() => handleFingerTest('moist')}>
-							🌱 {t('check.moist')}
-						</button>
-						<button type="button" className="btn btn-secondary" onClick={() => handleFingerTest('wet')}>
-							🌊 {t('check.wet')}
-						</button>
-					</div>
-					<small className="finger-test-explain">{t('check.explain')}</small>
+					<FingerTestOptions onSelect={handleFingerTest} />
 				</div>
 			)}
 
@@ -754,7 +720,7 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 					<button
 						type="button"
 						className={`status-item chart-toggle ${showChart ? 'active' : ''}`}
-						onClick={() => setShowChart((v) => !v)}
+						onClick={() => { setShowChart((v) => !v); sheet?.expand(); }}
 						title={t('chart.title')}
 						aria-expanded={showChart}
 					>
@@ -808,6 +774,9 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 				</div>
 			)}
 
+			{sheet && healthAlert}
+			{sheet && <div className="actions sheet-actions">{mainActions}</div>}
+
 			{plant.wateringSchedule && (
 				<div className="seasonal-info">
 					<small>💧 {t(`seasons.${season}`)}: ogni {plant.wateringSchedule[season]}g</small>
@@ -842,6 +811,7 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 				</button>
 			)}
 
+			{sheet && purchaseRow}
 			{plant.recommendedFertilizer && (
 				<div className="info-row">🌿 {t('plant.recommendedFertilizer')}: {plant.recommendedFertilizer}</div>
 			)}
@@ -852,11 +822,7 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 				{plant.lastFertilized && <small>🧪 {t('plant.lastFertilized')}: {formatDate(plant.lastFertilized)}</small>}
 			</div>
 
-			{activeIssues.length > 0 && (
-				<div className="health-alert">
-					⚠️ {activeIssues.map((i) => getIssueLabel(i)).join(', ')}
-				</div>
-			)}
+			{!sheet && healthAlert}
 
 			{plant.notes && (
 				<p style={{ fontSize: '0.85rem', color: '#666', marginBottom: 12 }}>{plant.notes}</p>
@@ -864,28 +830,14 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 
 			{assistantMemos && onAssistantChange && <AssistantMemos memos={assistantMemos} onChange={onAssistantChange} />}
 
-			<div className="actions">
-				<div ref={waterButtonRef} className="action-btn-measure-wrap">
-					<ActionButton disabled={isDoneToday(plant.lastWatered)} className="btn btn-water" onClick={() => setActiveDialog('water')} label={`💧 ${t('actions.water')}`} />
+			{sheet ? (
+				<div className="actions">{secondaryActions}</div>
+			) : (
+				<div className="actions">
+					{mainActions}
+					{secondaryActions}
 				</div>
-				<div ref={fertButtonRef} className="action-btn-measure-wrap">
-					<ActionButton disabled={isDoneToday(plant.lastFertilized)} className="btn btn-fertilize" onClick={() => setActiveDialog('fertilize')} label={`🧪 ${t('actions.fertilize')}`} />
-				</div>
-				{!plant.sensors?.soilHumidity && !fingerTest && (
-					<button
-						type="button"
-						className={`btn btn-secondary ${showCheck ? 'active' : ''}`}
-						onClick={() => setShowCheck((v) => !v)}
-						title={t('actions.check')}
-						aria-expanded={showCheck}
-					>
-						👆
-					</button>
-				)}
-				<ActionButton disabled={isDoneToday(plant.lastRepotted)} className="btn btn-secondary" onClick={() => setActiveDialog('repot')} label={`🪴 ${t('actions.repot')}`} />
-				<ActionButton disabled={isDoneToday(plant.lastPruned)} className="btn btn-secondary" onClick={handlePrune} label={`✂️ ${t('actions.prune')}`} />
-				<button className="btn btn-secondary" onClick={onEdit}>✏️</button>
-			</div>
+			)}
 
 			<div className="card-expandable">
 				<button className="btn btn-link" onClick={() => setShowHealth(!showHealth)}>
@@ -926,7 +878,7 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 							<strong>{t('health.active')}:</strong>
 							{activeIssues.map((issue) => (
 								<div key={issue.id} className="health-item active">
-									<span>{getIssueLabel(issue)} - {formatDate(issue.detectedDate)}</span>
+									<span>{issueLabel(issue)} - {formatDate(issue.detectedDate)}</span>
 									{issue.imageUrl && <img className="issue-thumb" src={withBase(issue.imageUrl)} alt="" loading="lazy" decoding="async" />}
 									<button className="btn btn-sm btn-secondary" onClick={() => handleResolveIssue(issue.id)}>✓</button>
 								</div>
@@ -939,7 +891,7 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 							<strong>{t('health.history')}:</strong>
 							{resolvedIssues.map((issue) => (
 								<div key={issue.id} className="health-item resolved">
-									<span>{getIssueLabel(issue)} - {formatDate(issue.detectedDate)} → {formatDate(issue.resolvedDate)}</span>
+									<span>{issueLabel(issue)} - {formatDate(issue.detectedDate)} → {formatDate(issue.resolvedDate)}</span>
 									{issue.imageUrl && <img className="issue-thumb" src={withBase(issue.imageUrl)} alt="" loading="lazy" decoding="async" />}
 									{issue.treatment && <small>{issue.treatment}</small>}
 								</div>
@@ -979,7 +931,7 @@ export function PlantCard({ plant, readings, actions, anchorId, onWater, onFerti
 						: lastPotSizeCm ?? plant.potSizeCm ?? undefined
 					}
 					defaultAmount={amountAdvice.suggested}
-					amountHint={amountHint}
+					amountHint={amountHint(amountAdvice)}
 					onConfirm={handleDialogConfirm}
 					onClose={() => setActiveDialog(null)}
 				/>

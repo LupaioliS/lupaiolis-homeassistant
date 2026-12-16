@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { Plant, WaterAmount, WaterSource } from '../../shared/types';
 import { t } from '../i18n';
 import { WATER_AMOUNTS, WATER_AMOUNT_EMOJI } from '../waterAmount';
@@ -79,7 +80,8 @@ export function ActionDialog({ type, plant, defaultValue, defaultAmount, amountH
 
 	const potScale = POT_MIN_SCALE + ((value - POT_MIN_CM) / (POT_MAX_CM - POT_MIN_CM)) * (POT_MAX_SCALE - POT_MIN_SCALE);
 
-	return (
+	// Fuori dalla scheda che lo apre: nel pannello del telefono resterebbe ritagliato.
+	return createPortal(
 		<div className="modal-overlay" onClick={closeOnOverlay ? onClose : undefined}>
 			<div className="modal action-dialog" onClick={(e) => e.stopPropagation()}>
 				<h2>{title}</h2>
@@ -171,6 +173,7 @@ export function ActionDialog({ type, plant, defaultValue, defaultAmount, amountH
 					</button>
 				</div>
 			</div>
-		</div>
+		</div>,
+		document.body,
 	);
 }

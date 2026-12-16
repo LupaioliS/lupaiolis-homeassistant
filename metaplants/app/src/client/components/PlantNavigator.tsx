@@ -26,7 +26,7 @@ const RING_OK = '#4ade80';
  * L'anello attorno alla foto è diviso in un arco per ogni bisogno attivo:
  * si legge lo stato di tutte le piante senza scorrere fino alle schede.
  */
-function ringBackground(needs: PlantNeeds | undefined): string {
+export function ringBackground(needs: PlantNeeds | undefined): string {
 	const colors: string[] = [];
 	if (needs?.needsWater) colors.push(RING_COLORS.water);
 	if (needs?.needsFertilize) colors.push(RING_COLORS.fertilize);

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.18.0
+
+**New layout on phones.** The page was almost 12 screens long with 14 plants; now each thing has its place and everything is still there. It applies to the installed app and to Home Assistant opened on a phone. On a computer nothing changes.
+
+- **A bar at the bottom** with Today, Plants, Assistant and More (history, add plant, alerts and notifications)
+- **Today** lists only the plants that need something, driest first, with the assistant's plan on top. What counts as a need is still your choice, now under More
+- **One line per plant**, with its status and the right button: 💧 to water, 👆 to say how the soil feels, without opening the plant
+- **The plant's card is a panel you drag.** Half open it shows status and actions; pull it up for the chart, notes, health, products and dates, pull it down to close it. Tap the photo to see it in full
+- **Back** closes the panel, then returns to Today, and only then leaves the app
+- **History** is a list instead of a table wider than the screen, 30 entries at a time
+
 ## 1.17.0
 
 **MetaPlants can be installed on the phone as its own app.** Own icon, full screen, no need to go through Home Assistant. The add-on still runs in Home Assistant and the sidebar page works exactly as before.

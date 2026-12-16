@@ -111,7 +111,11 @@ interface ActionHistoryProps {
 	onBack: () => void;
 	/** Lo storico è la stessa sorgente da cui le schede leggono: dopo una modifica vanno riallineate. */
 	onChanged: () => void;
+	/** Righe al posto della tabella, poche alla volta. */
+	phone?: boolean;
 }
+
+const PHONE_PAGE = 30;
 
 /**
  * Lo storico azioni in tabella, modificabile.
@@ -121,13 +125,14 @@ interface ActionHistoryProps {
  * livello a cui la pianta chiede acqua. Dentro il container di Home Assistant i
  * JSON non sono raggiungibili, e questa è l'unica strada per correggerli.
  */
-export function ActionHistory({ plants, onBack, onChanged }: ActionHistoryProps) {
+export function ActionHistory({ plants, onBack, onChanged, phone }: ActionHistoryProps) {
 	const [actions, setActions] = useState<PlantAction[] | null>(null);
 	const [error, setError] = useState(false);
 	const [editingId, setEditingId] = useState<string | null>(null);
 	const [draft, setDraft] = useState<Draft | null>(null);
 	const [newRow, setNewRow] = useState<Draft | null>(null);
 	const [busy, setBusy] = useState(false);
+	const [limit, setLimit] = useState(phone ? PHONE_PAGE : Infinity);
 	const [plantFilter, setPlantFilter] = useState('');
 	const [typeFilter, setTypeFilter] = useState<ActionType | ''>('');
 
@@ -325,9 +330,9 @@ export function ActionHistory({ plants, onBack, onChanged }: ActionHistoryProps)
 	);
 
 	return (
-		<div className="history-page">
+		<div className={phone ? 'history-page history-phone' : 'history-page'}>
 			<div className="history-toolbar">
-				<button type="button" className="btn btn-secondary" onClick={onBack}>{t('history.back')}</button>
+				{!phone && <button type="button" className="btn btn-secondary" onClick={onBack}>{t('history.back')}</button>}
 				<select value={plantFilter} onChange={(e) => setPlantFilter(e.target.value)}>
 					<option value="">{t('history.allPlants')}</option>
 					{plants.map((p) => (
@@ -358,7 +363,7 @@ export function ActionHistory({ plants, onBack, onChanged }: ActionHistoryProps)
 			) : (
 				<div className="history-table-wrap">
 					<table className="history-table">
-						<thead>
+						{!phone && <thead>
 							<tr>
 								<th>{t('history.colDate')}</th>
 								<th>{t('history.colPlant')}</th>
@@ -368,7 +373,7 @@ export function ActionHistory({ plants, onBack, onChanged }: ActionHistoryProps)
 								<th>{t('history.colNotes')}</th>
 								<th />
 							</tr>
-						</thead>
+						</thead>}
 						<tbody>
 							{newRow && (
 								<tr className="history-row-new">
@@ -379,13 +384,27 @@ export function ActionHistory({ plants, onBack, onChanged }: ActionHistoryProps)
 									</td>
 								</tr>
 							)}
-							{visible.map((action) => {
+							{visible.slice(0, limit).map((action) => {
 								return editingId === action.id && draft ? (
 									<tr key={action.id} className="history-row-editing">
 										{renderEditor(draft, setDraft, false)}
 										<td className="history-row-actions">
 											<button type="button" className="btn btn-sm btn-primary" onClick={saveEdit} disabled={busy}>✓</button>
 											<button type="button" className="btn btn-sm btn-secondary" onClick={cancelEdit} disabled={busy}>✕</button>
+										</td>
+									</tr>
+								) : phone ? (
+									<tr key={action.id}>
+										<td className="history-phone-row">
+											<span>
+												<strong>{plantName(action.plantId)}</strong> · {TYPE_EMOJI[action.type]} {t(`actions.${action.type}`)}
+												{amountLabel(action) !== '—' && ` · ${amountLabel(action)}`}
+												{action.type === 'water' && action.source && action.source !== 'manual' && ` · ${SOURCE_EMOJI[action.source]} ${t(`actions.source_${action.source}`)}`}
+												<small>{new Date(action.date).toLocaleString(getLocale(), { dateStyle: 'medium', timeStyle: 'short' })}</small>
+												{action.notes && <small>{action.notes}</small>}
+											</span>
+											<button type="button" className="btn btn-sm btn-secondary" aria-label={t('assistant.editMemo')} onClick={() => startEdit(action)} disabled={busy}>✏️</button>
+											<button type="button" className="btn btn-sm btn-danger" aria-label={t('assistant.deleteMemo')} onClick={() => remove(action)} disabled={busy}>🗑️</button>
 										</td>
 									</tr>
 								) : (
@@ -411,6 +430,11 @@ export function ActionHistory({ plants, onBack, onChanged }: ActionHistoryProps)
 					</table>
 					{visible.length === 0 && !newRow && <p className="history-hint">{t('history.empty')}</p>}
 				</div>
+			)}
+			{visible.length > limit && (
+				<button type="button" className="btn btn-secondary history-more" onClick={() => setLimit((n) => n + PHONE_PAGE)}>
+					{t('phone.showMore').replace('{count}', String(visible.length - limit))}
+				</button>
 			)}
 		</div>
 	);

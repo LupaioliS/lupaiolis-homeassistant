@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import type { AssistantState, Plant, PlantAction, PlantReadings, WaterAmount, WaterSource } from '../shared/types';
+import type { AssistantState, Plant, PlantAction, PlantReadings, SoilFeel, WaterAmount, WaterSource } from '../shared/types';
 import { api } from './api';
 import { PlantCard } from './components/PlantCard';
 import { PlantForm } from './components/PlantForm';
@@ -7,6 +7,7 @@ import { ActionDialog, type ActionDialogResult } from './components/ActionDialog
 import { ActionHistory } from './components/ActionHistory';
 import { AttentionSettings } from './components/AttentionSettings';
 import { AssistantPanel } from './components/AssistantPanel';
+import { PhoneApp } from './components/PhoneApp';
 import { PlantNavigator, type PlantNeeds } from './components/PlantNavigator';
 import { t } from './i18n';
 import { getCurrentSeason, seasonEmoji } from './season';
@@ -16,6 +17,7 @@ import { adviseAmount } from './waterAmount';
 import { loadAttentionPrefs, saveAttentionPrefs, type AttentionPrefs } from './attentionPrefs';
 import { BASE_PATH } from './basePath';
 import { onOpenPlant } from './push';
+import { useIsPhone } from './useIsPhone';
 
 type SortOption = 'name' | 'species' | 'attention';
 
@@ -50,6 +52,7 @@ function soilJumpPrompt(plant: Plant): string {
 }
 
 export function App() {
+	const isPhone = useIsPhone();
 	const [plants, setPlants] = useState<Plant[]>([]);
 	const [showForm, setShowForm] = useState(false);
 	const [editingPlant, setEditingPlant] = useState<Plant | null>(null);
@@ -257,6 +260,11 @@ export function App() {
 		api.logAction(id, 'fertilize', { amountGrams }).catch(loadPlants);
 	};
 
+	const handleCheck = (plant: Plant, soil: SoilFeel) => {
+		patchPlant({ ...plant, lastSoilCheck: { date: new Date().toISOString(), soil } });
+		api.logAction(plant.id, 'check', { soil }).catch(loadPlants);
+	};
+
 	const handleDelete = async (id: string) => {
 		if (!confirm(t('plant.confirmDelete'))) return;
 		setPlants((prev) => prev.filter((p) => p.id !== id));
@@ -409,7 +417,99 @@ export function App() {
 			observer.observe(card);
 		}
 		return () => observer.disconnect();
-	}, [visibleIdsKey, showHistory]);
+	}, [visibleIdsKey, showHistory, isPhone]);
+
+	const searchField = (
+		<div className="plant-search-wrap">
+			<input
+				ref={searchInputRef}
+				type="text"
+				className="plant-search"
+				placeholder={t('app.searchPlaceholder')}
+				value={searchTerm}
+				onChange={(e) => setSearchTerm(e.target.value)}
+			/>
+			{searchTerm && (
+				<button
+					type="button"
+					className="plant-search-clear"
+					aria-label={t('app.clearSearch')}
+					onClick={() => setSearchTerm('')}
+				>
+					×
+				</button>
+			)}
+		</div>
+	);
+
+	const sortSelect = (
+		<select
+			className="plant-sort"
+			value={sortBy}
+			onChange={(e) => setSortBy(e.target.value as SortOption)}
+		>
+			<option value="name">{t('app.sortName')}</option>
+			<option value="species">{t('app.sortSpecies')}</option>
+			<option value="attention">{t('app.sortAttention')}</option>
+		</select>
+	);
+
+	const renderCard = (plant: Plant, sheet?: { expand: () => void }) => (
+		<PlantCard
+			key={plant.id}
+			plant={plant}
+			readings={readings[plant.id]}
+			actions={actionsByPlant[plant.id]}
+			anchorId={sheet ? undefined : cardAnchorId(plant.id)}
+			sheet={sheet}
+			onWater={(amount, source) => handleWater(plant.id, amount, source)}
+			onFertilize={(amountGrams) => handleFertilize(plant.id, amountGrams)}
+			onCheck={(soil) => handleCheck(plant, soil)}
+			onEdit={() => handleEdit(plant)}
+			onRefresh={loadPlants}
+			onPatch={patchPlant}
+			assistantMemos={assistant?.memos?.filter((m) => m.plantId === plant.id)}
+			onAssistantChange={setAssistant}
+		/>
+	);
+
+	const plantForm = showForm && (
+		<PlantForm
+			plant={editingPlant}
+			onSubmit={handleFormSubmit}
+			onClose={handleFormClose}
+			onDelete={editingPlant ? () => handleDelete(editingPlant.id) : undefined}
+		/>
+	);
+
+	if (isPhone) {
+		return (
+			<>
+				<PhoneApp
+					plants={plants}
+					listedPlants={sortedPlants}
+					controls={{ search: searchField, sort: sortSelect }}
+					needs={needsByPlant}
+					readings={readings}
+					actionsByPlant={actionsByPlant}
+					season={currentSeason}
+					assistant={assistant}
+					onAssistantChange={setAssistant}
+					attentionPrefs={attentionPrefs}
+					onAttentionPrefsChange={handleAttentionPrefsChange}
+					requested={requested}
+					renderCard={renderCard}
+					onWater={handleWater}
+					onFertilize={handleFertilize}
+					onCheck={handleCheck}
+					onAdd={() => setShowForm(true)}
+					onHistoryChanged={loadPlants}
+				/>
+				{soilPrompt}
+				{plantForm}
+			</>
+		);
+	}
 
 	if (showHistory) {
 		return (
@@ -480,35 +580,8 @@ export function App() {
 
 			{plants.length > 0 && (
 				<div className="plant-controls">
-					<div className="plant-search-wrap">
-						<input
-							ref={searchInputRef}
-							type="text"
-							className="plant-search"
-							placeholder={t('app.searchPlaceholder')}
-							value={searchTerm}
-							onChange={(e) => setSearchTerm(e.target.value)}
-						/>
-						{searchTerm && (
-							<button
-								type="button"
-								className="plant-search-clear"
-								aria-label={t('app.clearSearch')}
-								onClick={() => setSearchTerm('')}
-							>
-								×
-							</button>
-						)}
-					</div>
-					<select
-						className="plant-sort"
-						value={sortBy}
-						onChange={(e) => setSortBy(e.target.value as SortOption)}
-					>
-						<option value="name">{t('app.sortName')}</option>
-						<option value="species">{t('app.sortSpecies')}</option>
-						<option value="attention">{t('app.sortAttention')}</option>
-					</select>
+					{searchField}
+					{sortSelect}
 				</div>
 			)}
 
@@ -533,22 +606,7 @@ export function App() {
 				</div>
 			) : (
 				<div className="plant-grid">
-					{sortedPlants.map((plant) => (
-						<PlantCard
-							key={plant.id}
-							plant={plant}
-							readings={readings[plant.id]}
-							actions={actionsByPlant[plant.id]}
-							anchorId={cardAnchorId(plant.id)}
-							onWater={(amount, source) => handleWater(plant.id, amount, source)}
-							onFertilize={(amountGrams) => handleFertilize(plant.id, amountGrams)}
-							onEdit={() => handleEdit(plant)}
-							onRefresh={loadPlants}
-							onPatch={patchPlant}
-							assistantMemos={assistant?.memos?.filter((m) => m.plantId === plant.id)}
-							onAssistantChange={setAssistant}
-						/>
-					))}
+					{sortedPlants.map((plant) => renderCard(plant))}
 				</div>
 			)}
 
@@ -562,14 +620,7 @@ export function App() {
 				/>
 			)}
 
-			{showForm && (
-				<PlantForm
-					plant={editingPlant}
-					onSubmit={handleFormSubmit}
-					onClose={handleFormClose}
-					onDelete={editingPlant ? () => handleDelete(editingPlant.id) : undefined}
-				/>
-			)}
+			{plantForm}
 		</div>
 	);
 }

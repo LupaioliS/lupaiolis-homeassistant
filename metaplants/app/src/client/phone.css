@@ -1,0 +1,556 @@
+/* App sul telefono (components/PhoneApp.tsx): barra in basso, righe, pannello. */
+.phone-app {
+  padding: 12px max(16px, env(safe-area-inset-right)) calc(84px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+
+.phone-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  margin-bottom: 12px;
+}
+
+.phone-head h1 {
+  flex: 1;
+  font-size: 1.5rem;
+  color: var(--green-800);
+}
+
+.phone-head .plant-sort {
+  max-width: 60%;
+  padding: 8px 10px;
+  font-size: 0.82rem;
+}
+
+.phone-season {
+  font-size: 0.85rem;
+  color: var(--green-700);
+}
+
+.phone-back {
+  width: 40px;
+  height: 40px;
+  border: none;
+  border-radius: 50%;
+  background: var(--green-100);
+  color: var(--green-800);
+  font-size: 1.5rem;
+  line-height: 1;
+}
+
+/* Resta in cima mentre si scorre: cercare dalla metà dell'elenco non deve far risalire. */
+.phone-search {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  margin: 0 -4px 8px;
+  padding: 4px;
+  background: var(--green-50);
+}
+
+/* Sotto i 16px iOS ingrandisce la pagina appena si tocca il campo. */
+.phone-app input:not([type='checkbox']),
+.phone-app textarea {
+  font-size: 16px;
+}
+
+/* ── Il giro dell'assistente in "Oggi" ── */
+.phone-plan {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--green-200);
+  border-radius: var(--radius);
+  background: var(--green-100);
+  color: var(--green-900);
+  font: inherit;
+  text-align: left;
+}
+
+.phone-plan-emoji {
+  font-size: 1.3rem;
+}
+
+.phone-plan-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.85rem;
+  line-height: 1.35;
+}
+
+.phone-plan-text > * {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+/* ── Righe ── */
+.plant-rows {
+  list-style: none;
+  overflow: hidden;
+  border: 1px solid var(--green-200);
+  border-radius: var(--radius);
+  background: #fff;
+}
+
+.plant-row {
+  display: flex;
+  align-items: center;
+  min-height: 66px;
+  padding-right: 10px;
+}
+
+.plant-row + .plant-row {
+  border-top: 1px solid var(--green-100);
+}
+
+.plant-row-main {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 8px 8px 10px;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.plant-row-main:active {
+  background: var(--green-50);
+}
+
+.plant-row-ring {
+  flex-shrink: 0;
+  width: 48px;
+  height: 48px;
+}
+
+.plant-row-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.plant-row-name {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.plant-row-name strong {
+  flex-shrink: 0;
+  max-width: 75%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--green-800);
+}
+
+.plant-row-name small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #6b7280;
+  font-style: italic;
+}
+
+.plant-row-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  margin-top: 2px;
+  color: var(--green-700);
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+.plant-row-status .is-overdue {
+  color: #b91c1c;
+}
+
+.plant-row-action,
+.plant-row-done {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 48px;
+  height: 48px;
+  border: none;
+  border-radius: 50%;
+  background: #f3f4f6;
+  font-size: 1.25rem;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.plant-row-action.is-urgent {
+  background: #dbeafe;
+}
+
+.plant-row-action-check.is-urgent,
+.plant-row-action-fertilize.is-urgent {
+  background: #fef3c7;
+}
+
+.plant-row-action:active {
+  transform: scale(0.92);
+}
+
+.plant-row-done {
+  background: none;
+  color: var(--green-600);
+  font-weight: 700;
+}
+
+/* ── Altro ── */
+.phone-menu {
+  overflow: hidden;
+  margin-bottom: 20px;
+  border: 1px solid var(--green-200);
+  border-radius: var(--radius);
+  background: #fff;
+}
+
+.phone-menu button {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  padding: 16px 14px;
+  border: none;
+  background: none;
+  color: var(--green-800);
+  font: inherit;
+  text-align: left;
+}
+
+.phone-menu button + button {
+  border-top: 1px solid var(--green-100);
+}
+
+.phone-settings .settings-toggle {
+  background: #fff;
+}
+
+/* ── Barra in basso ── */
+.tabbar {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 60;
+  display: flex;
+  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  border-top: 1px solid var(--green-200);
+  background: #fff;
+}
+
+.tabbar button {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 2px;
+  border: none;
+  background: none;
+  color: #6b7280;
+  font: inherit;
+  font-size: 0.72rem;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.tabbar button.active {
+  color: var(--green-700);
+  font-weight: 700;
+}
+
+.tabbar-icon {
+  position: relative;
+  padding: 2px 16px;
+  border-radius: 999px;
+  font-size: 1.2rem;
+  line-height: 1.3;
+}
+
+.tabbar button.active .tabbar-icon {
+  background: var(--green-100);
+}
+
+.tabbar-badge {
+  position: absolute;
+  top: -3px;
+  right: 2px;
+  min-width: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #dc2626;
+  color: #fff;
+  font-size: 0.66rem;
+  font-weight: 700;
+  line-height: 17px;
+  text-align: center;
+}
+
+/* ── Pannello ── */
+.sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 79;
+  background: rgba(0, 0, 0, 0.4);
+  opacity: 0;
+  transition: opacity 0.22s;
+  touch-action: none;
+}
+
+.sheet-backdrop.is-open {
+  opacity: 1;
+}
+
+.sheet {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  max-width: 700px;
+  height: 0;
+  margin: 0 auto;
+  border-radius: 18px 18px 0 0;
+  background: #fff;
+  outline: none;
+  transition: height 0.22s ease-out;
+}
+
+/* Le stesse proporzioni di HALF_RATIO e FULL_RATIO in BottomSheet.tsx. */
+.sheet.is-open.sheet-half {
+  height: 56vh;
+  height: 56dvh;
+}
+
+.sheet.is-open.sheet-full {
+  height: 92vh;
+  height: 92dvh;
+}
+
+.sheet.is-dragging {
+  transition: none;
+}
+
+.sheet-bar {
+  position: relative;
+  flex-shrink: 0;
+  height: 36px;
+  touch-action: none;
+}
+
+.sheet-handle {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  border: none;
+  background: none;
+}
+
+.sheet-handle::after {
+  content: '';
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  width: 40px;
+  height: 5px;
+  margin-left: -20px;
+  border-radius: 3px;
+  background: #d1d5db;
+}
+
+.sheet-close {
+  position: absolute;
+  top: 2px;
+  right: 8px;
+  width: 40px;
+  height: 40px;
+  border: none;
+  background: none;
+  color: #6b7280;
+  font-size: 1rem;
+}
+
+.sheet-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* A metà altezza un trascinamento muove il pannello, non il contenuto. */
+.sheet-half .sheet-body {
+  overflow: hidden;
+  touch-action: none;
+}
+
+.plant-card.plant-card-sheet {
+  padding: 0 16px calc(24px + env(safe-area-inset-bottom));
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.plant-card-sheet .status {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sheet-plant-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding-right: 24px;
+}
+
+.plant-card .sheet-plant-head .species,
+.plant-card .sheet-plant-head .location {
+  margin-bottom: 0;
+}
+
+.sheet-plant-thumb {
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  line-height: 0;
+}
+
+.sheet-plant-thumb img {
+  border: 1px solid var(--green-200);
+  border-radius: 12px;
+  object-fit: cover;
+}
+
+.sheet-plant-photo {
+  display: block;
+  width: 100%;
+  margin-bottom: 12px;
+  border-radius: 12px;
+}
+
+.sheet-actions {
+  margin: 4px 0 16px;
+}
+
+.sheet-actions .btn {
+  flex: 1 1 auto;
+  min-height: 46px;
+}
+
+.sheet-actions .action-btn-wrapper {
+  flex: 1 1 auto;
+}
+
+/* ── Storico ── */
+.history-phone .history-toolbar select {
+  flex: 1 1 40%;
+  min-width: 0;
+}
+
+.history-phone .history-toolbar .btn-primary {
+  flex: 1 1 100%;
+}
+
+.history-phone .history-table-wrap {
+  overflow: hidden;
+  padding: 0;
+}
+
+.history-phone .history-table,
+.history-phone .history-table tbody,
+.history-phone .history-table tr,
+.history-phone .history-table td {
+  display: block;
+  white-space: normal;
+}
+
+.history-phone .history-table tr {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--green-100);
+}
+
+.history-phone .history-table td {
+  padding: 0;
+  border: none;
+  background: none;
+}
+
+.history-phone .history-table td:empty {
+  display: none;
+}
+
+.history-phone .history-row-editing,
+.history-phone .history-row-new {
+  background: var(--green-50);
+}
+
+.history-phone .history-row-editing td + td,
+.history-phone .history-row-new td + td {
+  margin-top: 8px;
+}
+
+.history-phone .history-table input,
+.history-phone .history-table select {
+  width: 100%;
+  max-width: none;
+  padding: 9px 10px;
+  font-size: 16px;
+}
+
+.history-phone .history-amount-edit {
+  width: 100%;
+}
+
+.history-phone .history-table td.history-row-actions,
+.history-phone .history-table td.history-phone-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.history-phone-row > span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.history-phone-row small {
+  display: block;
+  color: #6b7280;
+}
+
+.history-phone-row .btn,
+.history-phone .history-row-actions .btn {
+  min-width: 40px;
+  min-height: 40px;
+}
+
+.history-more {
+  display: block;
+  width: 100%;
+  margin-top: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sheet,
+  .sheet-backdrop {
+    transition: none;
+  }
+}
