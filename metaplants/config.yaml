@@ -1,5 +1,5 @@
 name: "MetaPlants"
-version: "1.16.1"
+version: "1.17.0"
 slug: "metaplants"
 description: "Home Assistant add-on to manage household plants: watering, fertilizing, repotting, pruning, and health issue history"
 arch:
@@ -7,6 +7,10 @@ arch:
   - amd64
 ingress: true
 ingress_port: 3000
+ports:
+  3000/tcp: null
+ports_description:
+  3000/tcp: "Direct access for the phone app (requires app_password)"
 homeassistant_api: true
 panel_icon: "mdi:flower"
 map:
@@ -21,6 +25,8 @@ options:
   gemini_api_key: ""
   gemini_model: "gemini-3.5-flash-lite"
   assistant_hour: 8
+  app_password: ""
+  external_url: ""
 schema:
   mqtt_url: str
   mqtt_user: str?
@@ -31,3 +37,5 @@ schema:
   gemini_api_key: password?
   gemini_model: str?
   assistant_hour: "int(0,23)?"
+  app_password: password?
+  external_url: str?

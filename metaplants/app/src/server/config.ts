@@ -16,6 +16,8 @@ interface HaOptions {
 	gemini_api_key?: string;
 	gemini_model?: string;
 	assistant_hour?: number;
+	app_password?: string;
+	external_url?: string;
 }
 
 // Limiti di sicurezza: sotto i 5s si martella Home Assistant senza guadagno reale,
@@ -37,6 +39,18 @@ function readHour(raw: unknown): number {
 	const value = Number(raw);
 	if (raw === '' || raw == null || !Number.isFinite(value)) return DEFAULT_ASSISTANT_HOUR;
 	return Math.min(23, Math.max(0, Math.round(value)));
+}
+
+/** Scritto senza schema ("piante.miarete.ts.net") si intende https. */
+function readExternalUrl(raw: string): string {
+	const value = raw.trim();
+	if (!value) return '';
+	try {
+		const url = new URL(value.includes('://') ? value : `https://${value}`);
+		if (url.protocol === 'https:') return url.href;
+	} catch { /* avviso sotto */ }
+	console.warn(`[Config] external_url ignored, it must be an https address: ${value}`);
+	return '';
 }
 
 function readHaOptions(): HaOptions {
@@ -71,6 +85,10 @@ export interface AppConfig {
 	geminiModel: string;
 	/** Ora locale (0-23) del controllo giornaliero dell'assistente. */
 	assistantHour: number;
+	/** Password dell'accesso diretto (app sul telefono). Vuota = solo ingress. */
+	appPassword: string;
+	/** Indirizzo HTTPS dell'app fuori da Home Assistant. Vuoto = non impostato. */
+	externalUrl: string;
 }
 
 export const config: AppConfig = {
@@ -83,4 +101,6 @@ export const config: AppConfig = {
 	geminiApiKey: (haOptions.gemini_api_key || process.env.GEMINI_API_KEY || '').trim(),
 	geminiModel: (haOptions.gemini_model || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim(),
 	assistantHour: readHour(haOptions.assistant_hour ?? process.env.ASSISTANT_HOUR),
+	appPassword: haOptions.app_password || process.env.APP_PASSWORD || '',
+	externalUrl: readExternalUrl(haOptions.external_url || process.env.EXTERNAL_URL || ''),
 };

@@ -8,13 +8,14 @@ import { ActionHistory } from './components/ActionHistory';
 import { AttentionSettings } from './components/AttentionSettings';
 import { AssistantPanel } from './components/AssistantPanel';
 import { PlantNavigator, type PlantNeeds } from './components/PlantNavigator';
-import { t, initLocale } from './i18n';
+import { t } from './i18n';
 import { getCurrentSeason, seasonEmoji } from './season';
 import { getIntervalForSeason, isOverdue } from './plantStatus';
-import { assessWater } from './waterStatus';
+import { assessWater } from '../shared/waterStatus';
 import { adviseAmount } from './waterAmount';
 import { loadAttentionPrefs, saveAttentionPrefs, type AttentionPrefs } from './attentionPrefs';
 import { BASE_PATH } from './basePath';
+import { onOpenPlant } from './push';
 
 type SortOption = 'name' | 'species' | 'attention';
 
@@ -52,7 +53,6 @@ export function App() {
 	const [plants, setPlants] = useState<Plant[]>([]);
 	const [showForm, setShowForm] = useState(false);
 	const [editingPlant, setEditingPlant] = useState<Plant | null>(null);
-	const [ready, setReady] = useState(false);
 	const [readings, setReadings] = useState<Record<string, PlantReadings>>({});
 	const [actionsByPlant, setActionsByPlant] = useState<Record<string, PlantAction[]>>({});
 	const [searchTerm, setSearchTerm] = useState('');
@@ -69,12 +69,10 @@ export function App() {
 	// Pianta a cui scorrere appena la sua scheda è di nuovo nella griglia (dopo aver
 	// tolto un filtro di ricerca che la nascondeva).
 	const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
+	// Pianta chiesta toccando una notifica. Un oggetto e non l'id: toccarne due sulla
+	// stessa pianta deve riportarci due volte.
+	const [requested, setRequested] = useState<{ plantId: string } | null>(null);
 	const searchInputRef = useRef<HTMLInputElement>(null);
-
-	useEffect(() => {
-		initLocale().then(() => setReady(true));
-	}, []);
-
 
 	const loadPlants = useCallback(async () => {
 		const [data, initialReadings, allActions, assistantState] = await Promise.all([
@@ -104,8 +102,11 @@ export function App() {
 	// server decide anche quando un'irrigazione registrata spiega già la risalita
 	// (store.ts): il client non scarta più niente da solo.
 	const soilWaterQueue = useMemo(
-		() => plants.filter((p) => p.sensors?.soilJumpPendingAck === true && !answeredJumps.has(jumpKey(p))),
-		[plants, answeredJumps],
+		() => plants
+			.filter((p) => p.sensors?.soilJumpPendingAck === true && !answeredJumps.has(jumpKey(p)))
+			// Chi arriva da una notifica si aspetta per prima la domanda su quella pianta.
+			.sort((a, b) => Number(b.id === requested?.plantId) - Number(a.id === requested?.plantId)),
+		[plants, answeredJumps, requested],
 	);
 
 	useEffect(() => {
@@ -159,6 +160,11 @@ export function App() {
 			source.onmessage = (event) => {
 				lastEventAt = Date.now();
 				handleMessage(event);
+			};
+			// Chiusa per un errore HTTP: EventSource non dice quale. Una richiesta normale
+			// sì, e se è un 401 (password cambiata) AuthGate riporta al login.
+			source.onerror = () => {
+				if (source?.readyState === EventSource.CLOSED) loadPlants().catch(() => { /* ci pensa il watchdog */ });
 			};
 		};
 
@@ -359,6 +365,16 @@ export function App() {
 		scrollToCard(pendingScrollId);
 		setPendingScrollId(null);
 	}, [pendingScrollId]);
+
+	useEffect(() => onOpenPlant((plantId) => setRequested({ plantId })), []);
+
+	const plantsLoaded = plants.length > 0;
+	useEffect(() => {
+		if (!requested || !plantsLoaded) return;
+		setShowHistory(false);
+		setSearchTerm('');
+		setPendingScrollId(requested.plantId);
+	}, [requested, plantsLoaded]);
 
 	const focusSearch = () => {
 		window.scrollTo({ top: 0, behavior: 'smooth' });

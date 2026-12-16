@@ -4,7 +4,7 @@ import { t } from '../i18n';
 import { api } from '../api';
 import { computeSeasonalSuggestions, getCurrentSeason } from '../season';
 import { describeDue, getIntervalForSeason, DAY_MS, type DueInfo } from '../plantStatus';
-import { assessWater, isPredictionDueNow, needsFingerTest } from '../waterStatus';
+import { assessWater, isPredictionDueNow, needsFingerTest } from '../../shared/waterStatus';
 import { adviseAmount, WATER_AMOUNT_EMOJI } from '../waterAmount';
 import { withBase } from '../basePath';
 import { ActionDialog, type ActionDialogType, type ActionDialogResult } from './ActionDialog';

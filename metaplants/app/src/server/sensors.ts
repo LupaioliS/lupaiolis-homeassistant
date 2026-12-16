@@ -29,6 +29,13 @@ export function setOnReadingsUpdated(callback: (plant: Plant) => void): void {
 	onReadingsUpdated = callback;
 }
 
+// Un callback e non un import: push.ts legge le letture da qui, sarebbe un ciclo.
+let onSoilJump: ((plant: Plant) => void) | null = null;
+
+export function setOnSoilJump(callback: (plant: Plant) => void): void {
+	onSoilJump = callback;
+}
+
 export function getReadings(plantId: string): PlantReadings | undefined {
 	return readings.get(plantId);
 }
@@ -195,6 +202,7 @@ async function readPlant(snapshot: Plant): Promise<void> {
 		// La domanda viaggia dentro la pianta (soilJumpPendingAck): il client la
 		// ricava dallo stato, quindi basta questo evento.
 		broadcast({ type: 'plant-updated', plant: updated });
+		if (jumped) onSoilJump?.(updated);
 	}
 }
 

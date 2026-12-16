@@ -1,6 +1,6 @@
-import type { Plant, PlantReadings, Season, WateringPrediction } from '../shared/types';
-import { describeWaterDue, getIntervalForSeason, type WaterDue } from '../shared/schedule';
-import { assessSoil, type SoilSignal } from '../shared/soil';
+import type { Plant, PlantReadings, Season, WateringPrediction } from './types';
+import { describeWaterDue, getIntervalForSeason, type WaterDue } from './schedule';
+import { assessSoil, type SoilSignal } from './soil';
 
 // Sotto questa soglia la stima è considerata "adesso" invece di "fra pochi minuti".
 const DUE_NOW_DAYS = 0.05;

@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.17.0
+
+**MetaPlants can be installed on the phone as its own app.** Own icon, full screen, no need to go through Home Assistant. The add-on still runs in Home Assistant and the sidebar page works exactly as before.
+
+- It's off until you turn it on: set the new **app_password** option, give the add-on a port under *Network*, and reach that port over HTTPS. Steps in the README, [Phone App](README.md#phone-app)
+- The password is asked once per device. Changing it signs every device out
+- Without a password the port refuses everyone, so opening it by mistake doesn't expose your plants. Requests that don't come from the Home Assistant sidebar (other add-ons included) now need the password too
+- New **external_url** option: the HTTPS address of the app. ⚙️ in Home Assistant then shows it as a link, so you know what to open on the phone
+
+**Notifications from the phone app.** Turn them on from ⚙️ in the installed app; each phone chooses what it gets, and there's a button to send a test.
+
+- **One summary in the morning**, at `assistant_hour`: plants to water, soil to touch, plants to fertilize, the assistant's questions and its plan of the day. Nothing to do, no notification; fertilizing that's been late for days doesn't trigger one by itself either
+- **"Did you water?"** about half an hour after the sensor sees the soil get wetter (the time it takes to be sure it's not a glitch). Tapping it opens the question for that plant. Between 22:00 and 7:00 it waits for the morning summary
+- They go through Google's and Apple's push services, encrypted, so they arrive even when the phone can't reach the add-on (VPN off)
+
 ## 1.16.1
 
 **Assistant fixed: every check failed with *Gemini HTTP 404: Requested entity was not found*.** The response format introduced in 1.16.0 listed a field (the note to replace) that isn't there while the assistant has no notes yet, and Gemini answers that with a misleading 404 rather than a format error. Checks and replies work again; once the first notes exist the field is there and the format is consistent anyway.

@@ -1,6 +1,6 @@
 {
 	"name": "metaplants",
-	"version": "1.16.1",
+	"version": "1.17.0",
 	"description": "Plant manager for Home Assistant",
 	"homepage": "https://github.com/LupaioliS/lupaiolis-homeassistant#readme",
 	"repository": {
@@ -25,12 +25,14 @@
 		"dotenv": "^17.4.2",
 		"fastify": "^5.3.0",
 		"motion": "^12.42.0",
-		"mqtt": "^5.10.0"
+		"mqtt": "^5.10.0",
+		"web-push": "^4.0.0"
 	},
 	"devDependencies": {
 		"@types/node": "^22.15.0",
 		"@types/react": "^19.1.0",
 		"@types/react-dom": "^19.1.0",
+		"@types/web-push": "^3.6.4",
 		"@vitejs/plugin-react": "^4.4.0",
 		"concurrently": "^9.1.0",
 		"react": "^19.1.0",

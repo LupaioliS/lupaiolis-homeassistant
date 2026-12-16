@@ -60,6 +60,75 @@ Base project topics:
 
 Discovery is published under a configurable prefix (default: `homeassistant`).
 
+## Phone App
+
+MetaPlants can be installed on the phone as its own app, with its icon and
+without going through Home Assistant. Installing it from the Home Assistant
+sidebar isn't possible (the browser would install Home Assistant instead), so
+the app uses a direct address protected by a password:
+
+1. In the add-on **Configuration**, set `app_password`. Use a long one: it's all
+   that protects the address if you make it reachable from the internet.
+2. In the same page, under **Network**, set the host port for `3000/tcp` (e.g.
+   `3000`; show disabled ports if you don't see it). Restart the add-on.
+3. Put HTTPS in front of it. Phones only install apps from HTTPS addresses, and
+   MetaPlants itself speaks plain HTTP. Use what you already use for Home
+   Assistant (Tailscale, a Cloudflare Tunnel, Nginx Proxy Manager…) with
+   `http://<home-assistant-ip>:3000` as the target. It needs its own hostname
+   (e.g. `plants.example.com`), not a sub-path. Nabu Casa only forwards Home
+   Assistant, so it can't be used for this. For Tailscale see below.
+   Then write the address in the `external_url` option: ⚙️ in Home Assistant will
+   show it as a link.
+4. Open that address on the phone, enter the password, then:
+   - Android (Chrome): menu ⋮ → **Add to Home screen** → **Install**
+   - iPhone (Safari): Share → **Add to Home Screen**. The app may ask for the
+     password once more
+
+The password is asked once per device and lasts a year from the last use.
+Changing `app_password` signs out every device. After 10 wrong attempts sign-in
+is blocked for up to 10 minutes; devices already signed in keep working.
+
+The app needs a connection to the add-on: it doesn't work offline.
+
+### With Tailscale
+
+The Tailscale add-on can publish MetaPlants as a Tailscale Service with its own
+name. In its configuration:
+
+```yaml
+advertise_tags:
+  - tag:homeassistant
+services:
+  - name: svc:plants
+    target: http://127.0.0.1:3000
+    protocol: https
+    port: 443
+```
+
+`target` uses the host port chosen in step 2; `protocol` is the one the phone
+sees, so it must be `https`. In the Tailscale admin console enable MagicDNS and
+HTTPS certificates, define the service `plants` with port `tcp:443`, then restart
+the Tailscale add-on and approve it as a host for the service. The address is
+`https://plants.<your-tailnet>.ts.net`, and the phone needs Tailscale on to open
+it.
+
+### Notifications
+
+In the installed app, ⚙️ → **Get notifications**. On iPhone they need iOS 16.4 or
+later and only work from the app on the Home Screen.
+
+- **Morning summary**, once a day at `assistant_hour` (also without the
+  assistant): what to water, where to touch the soil, what to fertilize, plus the
+  assistant's questions and plan of the day. It isn't sent when there's nothing to
+  do. Plants late on fertilizer are listed, but alone they only trigger it on the
+  day they fall due.
+- **"Did you water?"**, about half an hour after a soil sensor sees water. Between
+  22:00 and 7:00 it's held for the morning summary.
+
+Each phone has its own switches. Notifications travel encrypted through Google's
+or Apple's push service, so they arrive with Tailscale off; opening the app from
+one still needs the connection.
+
 ## Environmental Readings
 
 You can link each plant to Home Assistant temperature and/or humidity sensors

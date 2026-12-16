@@ -1,8 +1,23 @@
-import type { ActionType, Plant, PlantAction, PlantActionOptions, PlantActionPatch, HealthIssue, ProductUsage, PlantReadings, HaEntityList, SensorSample, AssistantState } from '../shared/types';
+import type { ActionType, Plant, PlantAction, PlantActionOptions, PlantActionPatch, HealthIssue, ProductUsage, PlantReadings, HaEntityList, SensorSample, AssistantState, SessionState, PushInfo, PushPrefs } from '../shared/types';
 import { BASE_PATH } from './basePath';
 import { prepareImageForUpload } from './imageResize';
 
 const BASE = `${BASE_PATH}/api`;
+
+/** Lanciato quando il server non riconosce più la sessione: lo ascolta AuthGate. */
+export const AUTH_REQUIRED_EVENT = 'metaplants-auth-required';
+
+export class HttpError extends Error {
+	constructor(readonly status: number) {
+		super(`HTTP ${status}`);
+	}
+}
+
+function assertOk(res: Response) {
+	if (res.ok) return;
+	if (res.status === 401) window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
+	throw new HttpError(res.status);
+}
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
 	const headers: Record<string, string> = { ...(options?.headers as Record<string, string>) };
@@ -13,11 +28,23 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 		...options,
 		headers,
 	});
-	if (!res.ok) throw new Error(`HTTP ${res.status}`);
+	assertOk(res);
 	return res.json();
 }
 
 export const api = {
+	getPushInfo: () => request<PushInfo>('/push'),
+	pushStatus: (endpoint: string) =>
+		request<{ prefs: PushPrefs | null }>('/push/status', { method: 'POST', body: JSON.stringify({ endpoint }) }),
+	savePushDevice: (subscription: PushSubscriptionJSON, prefs: PushPrefs) =>
+		request<{ prefs: PushPrefs }>('/push/device', { method: 'POST', body: JSON.stringify({ subscription, prefs }) }),
+	removePushDevice: (endpoint: string) =>
+		request<{ success: boolean }>('/push/remove', { method: 'POST', body: JSON.stringify({ endpoint }) }),
+	testPush: (endpoint: string) =>
+		request<{ success: boolean }>('/push/test', { method: 'POST', body: JSON.stringify({ endpoint }) }),
+	getSession: () => request<SessionState>('/session'),
+	login: (password: string) =>
+		request<SessionState>('/login', { method: 'POST', body: JSON.stringify({ password }) }),
 	getPlants: () => request<Plant[]>('/plants'),
 	getPlant: (id: string) => request<Plant>(`/plants/${encodeURIComponent(id)}`),
 	createPlant: (data: Omit<Plant, 'id' | 'createdAt'>) =>
@@ -60,7 +87,7 @@ export const api = {
 		const form = new FormData();
 		form.append('file', prepared);
 		const res = await fetch(`${BASE}/upload`, { method: 'POST', body: form });
-		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		assertOk(res);
 		const data = (await res.json()) as { url: string };
 		return data.url;
 	},

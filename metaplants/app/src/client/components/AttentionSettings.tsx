@@ -1,4 +1,5 @@
 import { t } from '../i18n';
+import { PushSettings } from './PushSettings';
 import { ATTENTION_KINDS, type AttentionPrefs } from '../attentionPrefs';
 
 interface AttentionSettingsProps {
@@ -31,6 +32,7 @@ export function AttentionSettings({ prefs, onChange, onClose }: AttentionSetting
 					))}
 				</div>
 				<p className="settings-hint">{t('settings.attentionHint')}</p>
+				<PushSettings />
 				<div className="form-actions">
 					<button type="button" className="btn btn-primary" onClick={onClose}>{t('settings.close')}</button>
 				</div>

@@ -6,14 +6,17 @@ import fastifyMultipart from '@fastify/multipart';
 import path from 'path';
 import { plantRoutes } from './routes/plants';
 import { assistantRoutes } from './routes/assistant';
+import { pushRoutes } from './routes/push';
+import { notifySoilJump, startPush, stopPush } from './push';
 import { startAssistant, stopAssistant } from './assistant';
 import { connectMqtt, disconnectMqtt, publishAllPlants, publishPlant } from './mqtt';
 import { store, UPLOADS_DIR, ensureUploadsDir } from './store';
 import { addClient } from './events';
 import { config } from './config';
+import { registerAuth } from './auth';
 
 import { startScheduler, stopScheduler } from './scheduler';
-import { startSensorPolling, stopSensorPolling, setOnReadingsUpdated, migrateLegacySensorHistory } from './sensors';
+import { startSensorPolling, stopSensorPolling, setOnReadingsUpdated, setOnSoilJump, migrateLegacySensorHistory } from './sensors';
 import { loadHistory, startHistoryPersistence, stopHistoryPersistence } from './history';
 
 const fastify = Fastify({ logger: true });
@@ -26,9 +29,13 @@ async function start() {
 		limits: { fileSize: 8 * 1024 * 1024, files: 1 },
 	});
 
+	// Prima di tutte le rotte: protegge l'accesso diretto, fuori dall'ingress
+	registerAuth(fastify);
+
 	// API routes
 	await fastify.register(plantRoutes, { prefix: '/api' });
 	await fastify.register(assistantRoutes, { prefix: '/api' });
+	await fastify.register(pushRoutes, { prefix: '/api' });
 
 	// SSE endpoint for real-time updates
 	fastify.get('/api/events', (request, reply) => {
@@ -88,8 +95,10 @@ async function start() {
 	}
 
 	// HA sensor polling is independent of MQTT — must start even if MQTT is unreachable.
+	setOnSoilJump(notifySoilJump);
 	startSensorPolling();
 	startAssistant();
+	startPush();
 
 	const port = Number(process.env.PORT) || 3000;
 	await fastify.listen({ port, host: '0.0.0.0' });
@@ -99,6 +108,7 @@ async function start() {
 async function shutdown() {
 	stopScheduler();
 	stopAssistant();
+	stopPush();
 	stopSensorPolling();
 	stopHistoryPersistence(); // scrive su disco le letture non ancora salvate
 	await disconnectMqtt();

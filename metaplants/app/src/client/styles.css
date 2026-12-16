@@ -599,6 +599,26 @@ header h1 {
   background: var(--green-200);
 }
 
+/* Accesso diretto (app sul telefono) */
+.login {
+  max-width: 360px;
+  padding-top: 20vh;
+  text-align: center;
+}
+
+.login .form-group {
+  text-align: left;
+}
+
+.login p {
+  margin-bottom: 16px;
+  line-height: 1.5;
+}
+
+.login-error {
+  color: #b91c1c;
+}
+
 /* Modal / Form */
 .modal-overlay {
   position: fixed;
@@ -1378,6 +1398,14 @@ header h1 {
   font-weight: 600;
   color: var(--green-800);
   margin-bottom: 8px;
+}
+
+.settings-section-next {
+  margin-top: 24px;
+}
+
+.settings-test {
+  margin-top: 12px;
 }
 
 .settings-toggles {

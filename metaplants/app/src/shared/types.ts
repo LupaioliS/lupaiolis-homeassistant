@@ -410,3 +410,22 @@ export interface AssistantState {
 	cards: AssistantCard[];
 	memos: AssistantMemo[];
 }
+
+/** Accesso diretto fuori dall'ingress: `disabled` = nessuna password impostata nell'add-on. */
+export interface SessionState {
+	status: 'ok' | 'login' | 'disabled';
+}
+
+/** Le prime tre sono righe del riepilogo del mattino, soilJump è "hai innaffiato?". */
+export type PushKind = 'water' | 'fertilize' | 'assistant' | 'soilJump';
+/** Scelte per dispositivo, salvate sul server (è lui che manda). */
+export type PushPrefs = Record<PushKind, boolean>;
+export const PUSH_KINDS: PushKind[] = ['water', 'fertilize', 'assistant', 'soilJump'];
+export const DEFAULT_PUSH_PREFS: PushPrefs = { water: true, fertilize: true, assistant: true, soilJump: true };
+
+export interface PushInfo {
+	/** Chiave pubblica VAPID, per iscrivere il browser. */
+	publicKey: string;
+	/** Opzione external_url: dove si trova l'app fuori da Home Assistant. */
+	externalUrl: string | null;
+}
